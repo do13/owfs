@@ -74,6 +74,7 @@ enum e_long_option { e_error_print = 257, e_error_level, e_debug,
 	e_baud,
 	e_templow, e_temphigh,
 	e_detail,
+	e_usbserial,
 };
 
 #endif							/* OW_OPT_H */

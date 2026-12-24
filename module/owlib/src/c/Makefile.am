@@ -196,6 +196,7 @@ OWLIB_SOURCE = ow_dl.c            \
                ow_usb_msg.c       \
                ow_usb_cycle.c     \
                ow_usb_monitor.c   \
+               ow_usbserial_monitor.c \
                ow_util.c          \
                ow_verify.c        \
                ow_visibility.c    \

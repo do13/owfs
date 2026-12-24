@@ -144,6 +144,8 @@ struct port_in * AllocPort( const struct port_in * old_pin )
 			if ( old_pin->init_data != NULL ) {
 				new_pin->init_data = owstrdup( old_pin->init_data ) ;
 			}		
+			// never share the USB identity of another port
+			new_pin->usb_key = NULL ;
 		}
 		
 		// never copy file_descriptor (it's unique to port)
@@ -288,6 +290,7 @@ void RemovePort( struct port_in * pin )
 	/* Only if actually linked in and possibly active */
 	_MUTEX_DESTROY(pin->port_mutex);
 	SAFEFREE(pin->init_data) ;
+	SAFEFREE(pin->usb_key) ;
 
 	/* Finally delete the structure */
 	owfree(pin);

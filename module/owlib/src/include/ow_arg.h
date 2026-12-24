@@ -57,6 +57,7 @@ GOOD_OR_BAD ARG_DS1WM(const char *arg);
 GOOD_OR_BAD ARG_K1WM(const char *arg);
 GOOD_OR_BAD ARG_ENET(const char *arg);
 GOOD_OR_BAD ARG_PBM(const char *arg);
+GOOD_OR_BAD ARG_USBSerial_monitor(const char *arg);
 GOOD_OR_BAD ARG_EtherWeather(const char *arg);
 GOOD_OR_BAD ARG_External(const char *arg);
 GOOD_OR_BAD ARG_Xport(const char *arg);

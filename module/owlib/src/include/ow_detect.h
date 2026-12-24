@@ -56,6 +56,7 @@ GOOD_OR_BAD DS1410_detect(struct port_in * pin);
 GOOD_OR_BAD DS9097_detect(struct port_in * pin);
 GOOD_OR_BAD LINK_detect(struct port_in * pin);
 GOOD_OR_BAD PBM_detect(struct port_in * pin);
+GOOD_OR_BAD USBSerial_monitor_detect(struct port_in * pin);
 GOOD_OR_BAD HA7E_detect(struct port_in * pin);
 GOOD_OR_BAD DS1WM_detect(struct port_in * pin);
 GOOD_OR_BAD K1WM_detect(struct port_in * pin);

@@ -139,6 +139,7 @@ static ZERO_OR_ERROR FS_w_convert_temp(struct one_wire_query *owq)
 		case adapter_w1_monitor:
 		case adapter_browse_monitor:
 		case adapter_usb_monitor:
+		case adapter_usbserial_monitor:
 		case adapter_fake:
 		case adapter_tester:
 		case adapter_mock:
@@ -203,6 +204,7 @@ static ZERO_OR_ERROR FS_w_convert_volt(struct one_wire_query *owq)
 		case adapter_w1_monitor:
 		case adapter_browse_monitor:
 		case adapter_usb_monitor:
+		case adapter_usbserial_monitor:
 		case adapter_fake:
 		case adapter_tester:
 		case adapter_mock:
@@ -248,6 +250,7 @@ static ZERO_OR_ERROR FS_w_convert_iblss(struct one_wire_query *owq)
 		case adapter_w1_monitor:
 		case adapter_browse_monitor:
 		case adapter_usb_monitor:
+		case adapter_usbserial_monitor:
 		case adapter_fake:
 		case adapter_tester:
 		case adapter_mock:

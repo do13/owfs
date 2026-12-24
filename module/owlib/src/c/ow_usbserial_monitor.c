@@ -1,0 +1,602 @@
+/*
+    OWFS -- One-Wire filesystem
+    OWHTTPD -- One-Wire Web Server
+    Released under the GPL
+    See the header file: ow.h for full attribution
+    1wire/iButton system from Dallas Semiconductor
+*/
+
+/* USB serial bus master hotplug monitor
+ *
+ * This "adapter" is a thread that periodically looks at the USB serial
+ * ports of the system (Linux sysfs: /sys/class/tty/ttyUSB* and ttyACM*).
+ *
+ * Bus masters that can be identified unambiguously by their USB descriptor
+ * (VID:PID plus manufacturer/product strings) are detected and added while
+ * the program runs. When the USB device disappears, the port and all of its
+ * channels are removed again.
+ *
+ * Invoked by --usbserial=scan or --usbserial=scan:<seconds>
+ * (--pbm=scan is an alias)
+ *
+ * Note: many USB serial bus masters use the generic FTDI VID:PID, so the
+ * VID:PID alone is NOT enough. Entries in the table below should also check
+ * the manufacturer and/or product string.
+ */
+
+#include <config.h>
+#include "owfs_config.h"
+#include "ow.h"
+#include "ow_connection.h"
+
+#ifdef __linux__
+
+#include <dirent.h>
+
+static const char tty_class_dir[] = "/sys/class/tty" ;
+static char devices_dir[PATH_MAX] = "/sys/devices" ;
+#define USB_STRING_LEN  128
+
+/* Known USB serial bus masters */
+struct usbserial_id {
+	unsigned int vid ;
+	unsigned int pid ;
+	const char * manufacturer ;   // substring(s), case insensitive, alternatives separated by '|', NULL = don't care
+	const char * product_prefix ; // prefix, case insensitive, NULL = don't care
+	enum bus_mode busmode ;
+	const char * name ;
+} ;
+
+static const struct usbserial_id usbserial_table[] = {
+	// ElabNET Power Bus Master (FTDI FT-X with custom strings)
+	// USB descriptor: manufacturer "Elaborated Networks GmbH", product "PBM01-USB", serial "BM_xxxxxxxx"
+	{ 0x0403, 0x6015, "Elaborated Networks|ElabNET", "PBM", bus_pbm, "PBM", },
+} ;
+#define USBSERIAL_TABLE_SIZE ( sizeof(usbserial_table) / sizeof(usbserial_table[0]) )
+
+/* One USB serial port found in sysfs */
+struct usbserial_found {
+	char devnode[PATH_MAX] ;   // e.g. /dev/ttyUSB0
+	char key[PATH_MAX] ;       // unique identity of the physical device instance
+	const struct usbserial_id * id ;
+} ;
+
+/* List of keys seen in one scan */
+struct usbserial_keylist {
+	char ** keys ;
+	int count ;
+	int allocated ;
+} ;
+
+static void USBSerial_monitor_close(struct connection_in *in);
+static GOOD_OR_BAD usbserial_monitor_in_use(const struct connection_in * in_selected) ;
+static void * USBSerial_monitor_loop( void * v );
+static void USBSerial_scan(void) ;
+static GOOD_OR_BAD USBSerial_examine( const char * ttyname, struct usbserial_found * found ) ;
+static GOOD_OR_BAD read_sysfs_string( const char * dir, const char * attr, char * buf, size_t len ) ;
+static GOOD_OR_BAD read_sysfs_hex( const char * dir, const char * attr, unsigned int * value ) ;
+static const struct usbserial_id * USBSerial_match( const char * usbdir ) ;
+static int string_contains_any( const char * haystack, const char * alternatives ) ;
+static GOOD_OR_BAD USBSerial_known( const struct usbserial_found * found ) ;
+static void USBSerial_add( const struct usbserial_found * found ) ;
+static void USBSerial_remove_missing( const struct usbserial_keylist * kl ) ;
+static GOOD_OR_BAD USBSerial_nomatch( struct port_in * trial, struct port_in * existing ) ;
+static void keylist_add( struct usbserial_keylist * kl, const char * key ) ;
+static int keylist_has( const struct usbserial_keylist * kl, const char * key ) ;
+static void keylist_free( struct usbserial_keylist * kl ) ;
+static void keylist_remove( struct usbserial_keylist * kl, const char * key ) ;
+static void keylist_keep( struct usbserial_keylist * kl, const struct usbserial_keylist * keep ) ;
+
+/* Devices that could not be added yet (no access, detection failed).
+ * They are retried at every scan, but reported at CONNECT level only the
+ * first time. Used by the monitor thread only. */
+static struct usbserial_keylist failed_devices = { NULL, 0, 0, } ;
+
+#define USBSERIAL_LOG(first, ...) \
+	do { if (first) { LEVEL_CONNECT(__VA_ARGS__) ; } else { LEVEL_DEBUG(__VA_ARGS__) ; } } while (0)
+
+/* Device-specific functions */
+GOOD_OR_BAD USBSerial_monitor_detect(struct port_in *pin)
+{
+	struct connection_in * in = pin->first ;
+	struct address_pair ap ;
+	pthread_t thread ;
+
+	{
+		// compare against resolved paths later
+		char resolved[PATH_MAX] ;
+		if ( realpath( devices_dir, resolved ) != NULL ) {
+			snprintf( devices_dir, sizeof(devices_dir), "%s", resolved ) ;
+		}
+	}
+
+	/* init_data has form "scan" or "scan:15" (15 seconds) */
+	in->master.usbserial_monitor.scan_interval = DEFAULT_USBSERIAL_SCAN_INTERVAL ;
+	Parse_Address( pin->init_data, &ap ) ;
+	if ( ap.entries == 2 && ap.second.type == address_numeric && ap.second.number > 0 ) {
+		in->master.usbserial_monitor.scan_interval = ap.second.number ;
+	}
+	Free_Address( &ap ) ;
+
+	pin->type = ct_none ;
+
+	SAFEFREE(DEVICENAME(in)) ;
+	DEVICENAME(in) = owstrdup("USB serial bus monitor") ;
+
+	pin->file_descriptor = FILE_DESCRIPTOR_BAD;
+	in->iroutines.detect = USBSerial_monitor_detect;
+	in->Adapter = adapter_usbserial_monitor;
+	in->iroutines.reset = NO_RESET_ROUTINE;
+	in->iroutines.next_both = NO_NEXT_BOTH_ROUTINE;
+	in->iroutines.PowerByte = NO_POWERBYTE_ROUTINE;
+	in->iroutines.ProgramPulse = NO_PROGRAMPULSE_ROUTINE;
+	in->iroutines.sendback_data = NO_SENDBACKDATA_ROUTINE;
+	in->iroutines.sendback_bits = NO_SENDBACKBITS_ROUTINE;
+	in->iroutines.select = NO_SELECT_ROUTINE;
+	in->iroutines.select_and_sendback = NO_SELECTANDSENDBACK_ROUTINE ;
+	in->iroutines.set_config = NO_SET_CONFIG_ROUTINE;
+	in->iroutines.get_config = NO_GET_CONFIG_ROUTINE;
+	in->iroutines.reconnect = NO_RECONNECT_ROUTINE;
+	in->iroutines.close = USBSerial_monitor_close;
+	in->iroutines.verify = NO_VERIFY_ROUTINE ;
+	in->iroutines.flags = ADAP_FLAG_sham;
+	in->adapter_name = "USB serial scan";
+	pin->busmode = bus_usbserial_monitor ;
+
+	Init_Pipe( in->master.usbserial_monitor.shutdown_pipe ) ;
+	if ( pipe( in->master.usbserial_monitor.shutdown_pipe ) != 0 ) {
+		ERROR_DEFAULT("Cannot allocate a shutdown pipe. The program shutdown may be messy");
+		Init_Pipe( in->master.usbserial_monitor.shutdown_pipe ) ;
+	}
+
+	if ( BAD( usbserial_monitor_in_use(in) ) ) {
+		LEVEL_CONNECT("Second call for USB serial scanning ignored") ;
+		return gbBAD ;
+	}
+
+	if ( pthread_create(&thread, DEFAULT_THREAD_ATTR, USBSerial_monitor_loop, (void *) in) != 0 ) {
+		ERROR_CALL("Cannot create the USB serial monitoring thread");
+		return gbBAD ;
+	}
+
+	LEVEL_CONNECT("USB serial bus master monitor started (interval %d s)", in->master.usbserial_monitor.scan_interval) ;
+	return gbGOOD ;
+}
+
+static GOOD_OR_BAD usbserial_monitor_in_use(const struct connection_in * in_selected)
+{
+	struct port_in * pin ;
+
+	for ( pin = Inbound_Control.head_port ; pin != NULL ; pin = pin->next ) {
+		if ( pin->busmode != bus_usbserial_monitor ) {
+			continue ;
+		}
+		if ( pin->first != in_selected ) {
+			return gbBAD ;
+		}
+	}
+	return gbGOOD;
+}
+
+static void USBSerial_monitor_close(struct connection_in *in)
+{
+	if ( FILE_DESCRIPTOR_VALID( in->master.usbserial_monitor.shutdown_pipe[fd_pipe_write] ) ) {
+		ignore_result = write( in->master.usbserial_monitor.shutdown_pipe[fd_pipe_write],"X",1) ; //dummy payload
+	}
+	Test_and_Close_Pipe(in->master.usbserial_monitor.shutdown_pipe) ;
+}
+
+static void * USBSerial_monitor_loop( void * v )
+{
+	struct connection_in * in = v ;
+	FILE_DESCRIPTOR_OR_ERROR file_descriptor = in->master.usbserial_monitor.shutdown_pipe[fd_pipe_read] ;
+	int interval = in->master.usbserial_monitor.scan_interval ;
+
+	DETACH_THREAD;
+
+	// first scan right away (waits for the initial setup via MONITOR lock)
+	USBSerial_scan() ;
+
+	do {
+		fd_set readset;
+		struct timeval tv = { interval, 0, };
+
+		FD_ZERO(&readset);
+		if ( FILE_DESCRIPTOR_VALID( file_descriptor ) ) {
+			FD_SET(file_descriptor, &readset);
+		}
+
+		if ( select( file_descriptor+1, &readset, NULL, NULL, &tv ) != 0 ) {
+			break ; // shutdown (or error)
+		}
+		USBSerial_scan() ;
+	} while (1) ;
+
+	return VOID_RETURN ;
+}
+
+/* One complete pass: add new devices, remove vanished ones */
+static void USBSerial_scan(void)
+{
+	DIR * dir ;
+	struct dirent * de ;
+	struct usbserial_keylist present = { NULL, 0, 0, } ;
+
+	dir = opendir( tty_class_dir ) ;
+	if ( dir == NULL ) {
+		LEVEL_DEBUG("Cannot open %s", tty_class_dir ) ;
+		return ;
+	}
+
+	MONITOR_RLOCK ;
+
+	while ( (de = readdir(dir)) != NULL ) {
+		struct usbserial_found found ;
+
+		if ( strncmp( de->d_name, "ttyUSB", 6 ) != 0 && strncmp( de->d_name, "ttyACM", 6 ) != 0 ) {
+			continue ;
+		}
+		if ( BAD( USBSerial_examine( de->d_name, &found ) ) ) {
+			continue ;
+		}
+		keylist_add( &present, found.key ) ;
+
+		if ( GOOD( USBSerial_known( &found ) ) ) {
+			continue ;
+		}
+		USBSerial_add( &found ) ;
+	}
+	closedir(dir) ;
+
+	USBSerial_remove_missing( &present ) ;
+	keylist_keep( &failed_devices, &present ) ; // forget failures of unplugged devices
+
+	MONITOR_RUNLOCK ;
+
+	keylist_free( &present ) ;
+}
+
+/* Look at /sys/class/tty/<ttyname> and find the USB device it belongs to */
+static GOOD_OR_BAD USBSerial_examine( const char * ttyname, struct usbserial_found * found )
+{
+	char link[PATH_MAX] ;
+	char usbdir[PATH_MAX] ;
+	char serial[USB_STRING_LEN] = "" ;
+	char devnum[USB_STRING_LEN] = "" ;
+	char * slash ;
+	const struct usbserial_id * id ;
+
+	if ( snprintf( link, sizeof(link), "%s/%s/device", tty_class_dir, ttyname ) >= (int) sizeof(link) ) {
+		return gbBAD ;
+	}
+	if ( realpath( link, usbdir ) == NULL ) {
+		return gbBAD ; // virtual tty without device
+	}
+
+	// walk up the device path until the USB device directory (has idVendor)
+	while ( 1 ) {
+		char test[PATH_MAX+16] ;
+		snprintf( test, sizeof(test), "%s/idVendor", usbdir ) ;
+		if ( access( test, R_OK ) == 0 ) {
+			break ;
+		}
+		slash = strrchr( usbdir, '/' ) ;
+		if ( slash == NULL || slash == usbdir || strlen(usbdir) <= strlen(devices_dir) ) {
+			return gbBAD ; // not a USB device
+		}
+		*slash = '\0' ;
+	}
+
+	id = USBSerial_match( usbdir ) ;
+	if ( id == NULL ) {
+		return gbBAD ;
+	}
+
+	read_sysfs_string( usbdir, "serial", serial, sizeof(serial) ) ;
+	read_sysfs_string( usbdir, "devnum", devnum, sizeof(devnum) ) ;
+	slash = strrchr( usbdir, '/' ) ;
+
+	// devnum changes with every enumeration, the tty name may change after a replug
+	// so a quick unplug/replug is still seen as a new device
+	snprintf( found->key, sizeof(found->key), "%s|%s|%s|%s", slash ? slash+1 : usbdir, devnum, serial, ttyname ) ;
+	snprintf( found->devnode, sizeof(found->devnode), "/dev/%s", ttyname ) ;
+	found->id = id ;
+	return gbGOOD ;
+}
+
+static const struct usbserial_id * USBSerial_match( const char * usbdir )
+{
+	unsigned int vid, pid ;
+	char manufacturer[USB_STRING_LEN] = "" ;
+	char product[USB_STRING_LEN] = "" ;
+	size_t i ;
+
+	if ( BAD( read_sysfs_hex( usbdir, "idVendor", &vid ) ) || BAD( read_sysfs_hex( usbdir, "idProduct", &pid ) ) ) {
+		return NULL ;
+	}
+	read_sysfs_string( usbdir, "manufacturer", manufacturer, sizeof(manufacturer) ) ;
+	read_sysfs_string( usbdir, "product", product, sizeof(product) ) ;
+
+	for ( i = 0 ; i < USBSERIAL_TABLE_SIZE ; ++i ) {
+		const struct usbserial_id * id = &usbserial_table[i] ;
+		if ( id->vid != vid || id->pid != pid ) {
+			continue ;
+		}
+		if ( id->manufacturer != NULL && ! string_contains_any( manufacturer, id->manufacturer ) ) {
+			continue ;
+		}
+		if ( id->product_prefix != NULL && strncasecmp( product, id->product_prefix, strlen(id->product_prefix) ) != 0 ) {
+			continue ;
+		}
+		return id ;
+	}
+	return NULL ;
+}
+
+/* case insensitive: does haystack contain one of the '|' separated alternatives? */
+static int string_contains_any( const char * haystack, const char * alternatives )
+{
+	const char * start = alternatives ;
+
+	while ( start != NULL && *start != '\0' ) {
+		const char * bar = strchr( start, '|' ) ;
+		size_t len = ( bar != NULL ) ? (size_t)( bar - start ) : strlen( start ) ;
+		const char * h ;
+		if ( len > 0 ) {
+			for ( h = haystack ; *h != '\0' ; ++h ) {
+				if ( strncasecmp( h, start, len ) == 0 ) {
+					return 1 ;
+				}
+			}
+		}
+		start = ( bar != NULL ) ? bar + 1 : NULL ;
+	}
+	return 0 ;
+}
+
+static GOOD_OR_BAD read_sysfs_string( const char * dir, const char * attr, char * buf, size_t len )
+{
+	char path[PATH_MAX+64] ;
+	FILE * f ;
+	size_t l ;
+
+	buf[0] = '\0' ;
+	snprintf( path, sizeof(path), "%s/%s", dir, attr ) ;
+	f = fopen( path, "r" ) ;
+	if ( f == NULL ) {
+		return gbBAD ;
+	}
+	if ( fgets( buf, len, f ) == NULL ) {
+		buf[0] = '\0' ;
+		fclose(f) ;
+		return gbBAD ;
+	}
+	fclose(f) ;
+	l = strlen(buf) ;
+	while ( l > 0 && ( buf[l-1] == '\n' || buf[l-1] == '\r' ) ) {
+		buf[--l] = '\0' ;
+	}
+	return gbGOOD ;
+}
+
+static GOOD_OR_BAD read_sysfs_hex( const char * dir, const char * attr, unsigned int * value )
+{
+	char buf[USB_STRING_LEN] ;
+	char * end ;
+
+	RETURN_BAD_IF_BAD( read_sysfs_string( dir, attr, buf, sizeof(buf) ) ) ;
+	*value = (unsigned int) strtoul( buf, &end, 16 ) ;
+	if ( end == buf ) {
+		return gbBAD ;
+	}
+	return gbGOOD ;
+}
+
+/* Is this device already in use?
+ * Either added by an earlier scan (same key) or configured statically
+ * on the same tty (e.g. --pbm=/dev/serial/by-id/...).
+ * Must be checked BEFORE detection: detection would reset the baud rate of a running adapter */
+static GOOD_OR_BAD USBSerial_known( const struct usbserial_found * found )
+{
+	struct port_in * pin ;
+	GOOD_OR_BAD ret = gbBAD ;
+	char found_resolved[PATH_MAX] ;
+
+	if ( realpath( found->devnode, found_resolved ) == NULL ) {
+		snprintf( found_resolved, sizeof(found_resolved), "%s", found->devnode ) ;
+	}
+
+	CONNIN_RLOCK ;
+	for ( pin = Inbound_Control.head_port ; pin != NULL ; pin = pin->next ) {
+		char resolved[PATH_MAX] ;
+		if ( pin->usb_key != NULL ) {
+			if ( strcmp( pin->usb_key, found->key ) == 0 ) {
+				ret = gbGOOD ;
+				break ;
+			}
+			continue ;
+		}
+		if ( pin->type != ct_serial || pin->init_data == NULL ) {
+			continue ;
+		}
+		if ( realpath( pin->init_data, resolved ) != NULL && strcmp( resolved, found_resolved ) == 0 ) {
+			ret = gbGOOD ;
+			break ;
+		}
+	}
+	CONNIN_RUNLOCK ;
+	return ret ;
+}
+
+static void USBSerial_add( const struct usbserial_found * found )
+{
+	struct port_in * pin = AllocPort(NULL) ;
+	struct connection_in * in ;
+	GOOD_OR_BAD detected = gbBAD ;
+	int first = ! keylist_has( &failed_devices, found->key ) ;
+
+	if ( pin == NULL ) {
+		return ;
+	}
+	in = pin->first ;
+
+	USBSERIAL_LOG( first, "USB serial scan: found %s at %s", found->id->name, found->devnode ) ;
+
+	if ( access( found->devnode, R_OK | W_OK ) != 0 ) {
+		// e.g. container without udev, or missing permissions (dialout group)
+		USBSERIAL_LOG( first, "USB serial scan: cannot access %s (%s), will retry", found->devnode, strerror(errno) ) ;
+		if ( first ) {
+			keylist_add( &failed_devices, found->key ) ;
+		}
+		RemovePort( pin ) ;
+		return ;
+	}
+
+	DEVICENAME(in) = owstrdup( found->devnode ) ;
+	pin->init_data = owstrdup( found->devnode ) ;
+	pin->usb_key = owstrdup( found->key ) ;
+	pin->busmode = found->id->busmode ;
+	pin->type = ct_serial ;
+
+	switch ( pin->busmode ) {
+		case bus_pbm:
+			detected = PBM_detect( pin ) ;
+			break ;
+		default:
+			LEVEL_DEBUG("No hotplug detection for this bus master type") ;
+			break ;
+	}
+
+	if ( BAD(detected) ) {
+		USBSERIAL_LOG( first, "USB serial scan: cannot open %s at %s, will retry", found->id->name, found->devnode ) ;
+		if ( first ) {
+			keylist_add( &failed_devices, found->key ) ;
+		}
+		RemovePort( pin ) ; // not linked, just free
+		return ;
+	}
+	keylist_remove( &failed_devices, found->key ) ;
+
+	Add_InFlight( USBSerial_nomatch, pin ) ;
+	// directory and device location caches are keyed by bus index, and indexes get reused
+	Cache_Clear() ;
+	LEVEL_CONNECT("USB serial scan: %s at %s added", found->id->name, found->devnode ) ;
+}
+
+/* Remove all ports added by this monitor whose USB device is gone */
+static void USBSerial_remove_missing( const struct usbserial_keylist * kl )
+{
+	struct usbserial_keylist gone = { NULL, 0, 0, } ;
+	struct port_in * pin ;
+	int i ;
+
+	// collect first: Del_InFlight needs the write lock
+	CONNIN_RLOCK ;
+	for ( pin = Inbound_Control.head_port ; pin != NULL ; pin = pin->next ) {
+		if ( pin->usb_key != NULL && ! keylist_has( kl, pin->usb_key ) ) {
+			keylist_add( &gone, pin->usb_key ) ;
+		}
+	}
+	CONNIN_RUNLOCK ;
+
+	for ( i = 0 ; i < gone.count ; ++i ) {
+		struct port_in example ;
+		memset( &example, 0, sizeof(example) ) ;
+		example.usb_key = gone.keys[i] ;
+		LEVEL_CONNECT("USB serial scan: device %s disappeared, removing its bus master", gone.keys[i] ) ;
+		Del_InFlight( USBSerial_nomatch, &example ) ;
+	}
+	if ( gone.count > 0 ) {
+		// drop directories and device locations of the removed buses
+		Cache_Clear() ;
+	}
+
+	keylist_free( &gone ) ;
+}
+
+// GOOD means no match
+static GOOD_OR_BAD USBSerial_nomatch( struct port_in * trial, struct port_in * existing )
+{
+	if ( trial->usb_key == NULL || existing->usb_key == NULL ) {
+		return gbGOOD ;
+	}
+	if ( strcmp( trial->usb_key, existing->usb_key ) != 0 ) {
+		return gbGOOD ;
+	}
+	return gbBAD ;
+}
+
+static void keylist_add( struct usbserial_keylist * kl, const char * key )
+{
+	if ( kl->count >= kl->allocated ) {
+		int n = kl->allocated ? 2 * kl->allocated : 8 ;
+		char ** k = owrealloc( kl->keys, n * sizeof(char *) ) ;
+		if ( k == NULL ) {
+			return ;
+		}
+		kl->keys = k ;
+		kl->allocated = n ;
+	}
+	kl->keys[kl->count] = owstrdup( key ) ;
+	if ( kl->keys[kl->count] != NULL ) {
+		++kl->count ;
+	}
+}
+
+static int keylist_has( const struct usbserial_keylist * kl, const char * key )
+{
+	int i ;
+	for ( i = 0 ; i < kl->count ; ++i ) {
+		if ( strcmp( kl->keys[i], key ) == 0 ) {
+			return 1 ;
+		}
+	}
+	return 0 ;
+}
+
+static void keylist_remove( struct usbserial_keylist * kl, const char * key )
+{
+	int i ;
+	for ( i = 0 ; i < kl->count ; ++i ) {
+		if ( strcmp( kl->keys[i], key ) == 0 ) {
+			owfree( kl->keys[i] ) ;
+			kl->keys[i] = kl->keys[--kl->count] ;
+			return ;
+		}
+	}
+}
+
+/* drop all keys of kl that are not in keep */
+static void keylist_keep( struct usbserial_keylist * kl, const struct usbserial_keylist * keep )
+{
+	int i = 0 ;
+	while ( i < kl->count ) {
+		if ( keylist_has( keep, kl->keys[i] ) ) {
+			++i ;
+		} else {
+			owfree( kl->keys[i] ) ;
+			kl->keys[i] = kl->keys[--kl->count] ;
+		}
+	}
+}
+
+static void keylist_free( struct usbserial_keylist * kl )
+{
+	int i ;
+	for ( i = 0 ; i < kl->count ; ++i ) {
+		owfree( kl->keys[i] ) ;
+	}
+	SAFEFREE( kl->keys ) ;
+	kl->count = kl->allocated = 0 ;
+}
+
+#else /* __linux__ */
+
+GOOD_OR_BAD USBSerial_monitor_detect(struct port_in *pin)
+{
+	(void) pin ;
+	LEVEL_DEFAULT( "USB serial hotplug monitoring is only supported on Linux" ) ;
+	return gbBAD ;
+}
+
+#endif /* __linux__ */
