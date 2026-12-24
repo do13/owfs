@@ -36,6 +36,17 @@ Changes details of bus timing (see DS2480B datasheet). Some devices, like the
 cannot work with
 .I flextime.
 .TP
+.I --pbm_lowlatency | --pbm_stdlatency \fB(PBM)\fB
+.br
+The PBM is connected by an FTDI USB chip, which holds back short answers
+for up to 16 ms.
+.I --pbm_lowlatency
+(default) sets the latency to 1 ms, which makes most accesses 2 to 4 times
+faster. The chip then causes about 1000 USB interrupts per second while the
+port is open, instead of about 60. On very weak or battery powered systems
+.I --pbm_stdlatency
+keeps the chip's default. Linux only.
+.TP
 \fI--baud=\fI\fR1200|9600|19200|38400|57600|115200\fR \fB(DS2480B,LINK,HA5)\fB
 Sets the initial serial port communication speed for all bus masters. Not all serial devices support all speeds. You can change the individual bus master speed for a device of the
 .B LINK

@@ -19,6 +19,11 @@
 #include "ow_connection.h"
 #include "ow_codes.h"
 
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/serial.h>
+#endif
+
 #define MAX_PBM_VERSION_LENGTH	36
 #define MAX_SERIAL	8
 #define PBM_FIFO_SIZE LINK_FIFO_SIZE
@@ -49,6 +54,7 @@ static GOOD_OR_BAD PBM_version_wake(struct connection_in * in, char* type_string
 static void PBM_wait_bootloader(struct connection_in * in);
 
 static void PBM_set_baud(struct connection_in * in) ;
+static void PBM_low_latency(struct connection_in * in) ;
 static GOOD_OR_BAD PBM_read(BYTE * buf, size_t size, struct connection_in * in);
 static GOOD_OR_BAD PBM_read_true_length(BYTE * buf, size_t size, struct connection_in *in) ;
 static GOOD_OR_BAD PBM_write(const BYTE * buf, size_t size, struct connection_in *in);
@@ -156,6 +162,7 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 
 	/* Open the com port */
 	RETURN_BAD_IF_BAD(COM_open(in)) ;
+	PBM_low_latency(in) ;
 	
 	//COM_break( in ) ;
 	LEVEL_DEBUG("Slurp in initial bytes");
@@ -299,6 +306,34 @@ static GOOD_OR_BAD PBM_version(struct connection_in * in, char* type_string)
 	return gbGOOD;
 }
 
+/* The PBM is an FTDI chip: by default it holds back short answers for its
+   latency timer (16 ms). Every command waits for an answer, so ask the
+   serial driver for low latency (ftdi_sio: 1 ms). Not fatal if refused.
+   The setting stays with the device until it is unplugged, so with
+   --pbm_stdlatency clear it explicitly. */
+static void PBM_low_latency(struct connection_in * in)
+{
+#if defined(__linux__) && defined(TIOCGSERIAL) && defined(ASYNC_LOW_LATENCY)
+	struct serial_struct ss ;
+	FILE_DESCRIPTOR_OR_ERROR fd = in->pown->file_descriptor ;
+
+	if ( ioctl( fd, TIOCGSERIAL, &ss ) != 0 ) {
+		LEVEL_DEBUG("PBM: cannot read serial settings") ;
+		return ;
+	}
+	if ( Globals.pbm_lowlatency ) {
+		ss.flags |= ASYNC_LOW_LATENCY ;
+	} else {
+		ss.flags &= ~ASYNC_LOW_LATENCY ;
+	}
+	if ( ioctl( fd, TIOCSSERIAL, &ss ) != 0 ) {
+		LEVEL_DEBUG("PBM: cannot change the latency setting") ;
+	}
+#else
+	(void) in ;
+#endif
+}
+
 static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
 {
 	struct connection_in * in = pn->selected_connection ;
@@ -308,6 +343,7 @@ static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
 	pin->baud = B9600;
 
 	RETURN_BAD_IF_BAD( COM_open(in->master.pbm.head ) ) ;
+	PBM_low_latency(in->master.pbm.head) ;
 	PBM_channel_unknown(in) ;
 	if ( BAD( PBM_version_wake(in, NULL) )) {
 		COM_close(in->master.pbm.head) ;
