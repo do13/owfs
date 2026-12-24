@@ -108,6 +108,8 @@ struct global Globals = {
 #if OW_USB
 	.luc = NULL ,
 #endif /* OW_USB */
+
+	.pbm_lowlatency = 1 ,
 };
 
 // generic value for ignorable function returns 
