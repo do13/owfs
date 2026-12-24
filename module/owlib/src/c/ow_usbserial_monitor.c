@@ -10,6 +10,8 @@
  *
  * This "adapter" is a thread that periodically looks at the USB serial
  * ports of the system (Linux sysfs: /sys/class/tty/ttyUSB* and ttyACM*).
+ * The device node is found by its device number, so it may have another
+ * name than the tty (e.g. /dev/ttyPBM0 in a container).
  *
  * Bus masters that can be identified unambiguously by their USB descriptor
  * (VID:PID plus manufacturer/product strings) are detected and added while
@@ -75,6 +77,8 @@ static void USBSerial_scan(void) ;
 static GOOD_OR_BAD USBSerial_examine( const char * ttyname, struct usbserial_found * found ) ;
 static GOOD_OR_BAD read_sysfs_string( const char * dir, const char * attr, char * buf, size_t len ) ;
 static GOOD_OR_BAD read_sysfs_hex( const char * dir, const char * attr, unsigned int * value ) ;
+static GOOD_OR_BAD USBSerial_devnode( const char * ttyname, char * devnode, size_t len ) ;
+static int devnode_matches( const char * path, dev_t rdev ) ;
 static const struct usbserial_id * USBSerial_match( const char * usbdir ) ;
 static int string_contains_any( const char * haystack, const char * alternatives ) ;
 static GOOD_OR_BAD USBSerial_known( const struct usbserial_found * found ) ;
@@ -299,9 +303,69 @@ static GOOD_OR_BAD USBSerial_examine( const char * ttyname, struct usbserial_fou
 	// devnum changes with every enumeration, the tty name may change after a replug
 	// so a quick unplug/replug is still seen as a new device
 	snprintf( found->key, sizeof(found->key), "%s|%s|%s|%s", slash ? slash+1 : usbdir, devnum, serial, ttyname ) ;
-	snprintf( found->devnode, sizeof(found->devnode), "/dev/%s", ttyname ) ;
+	if ( BAD( USBSerial_devnode( ttyname, found->devnode, sizeof(found->devnode) ) ) ) {
+		LEVEL_DEBUG("USB serial scan: no device node for %s found", ttyname ) ;
+		snprintf( found->devnode, sizeof(found->devnode), "/dev/%s", ttyname ) ;
+	}
 	found->id = id ;
 	return gbGOOD ;
+}
+
+/* Is path a character device with this device number? (symlinks followed) */
+static int devnode_matches( const char * path, dev_t rdev )
+{
+	struct stat st ;
+	return stat( path, &st ) == 0 && S_ISCHR( st.st_mode ) && st.st_rdev == rdev ;
+}
+
+/* Find the device node of a tty by its device number.
+ * Usually /dev/<ttyname>, but a container may get the device under another
+ * name (e.g. /dev/ttyPBM0) or only as a link in /dev/serial/by-id */
+static GOOD_OR_BAD USBSerial_devnode( const char * ttyname, char * devnode, size_t len )
+{
+	static const char * search_dirs[] = { "/dev", "/dev/serial/by-id", "/dev/serial/by-path", } ;
+	char dir[PATH_MAX] ;
+	char numbers[USB_STRING_LEN] ;
+	unsigned int maj, min ;
+	dev_t rdev ;
+	size_t i ;
+
+	snprintf( dir, sizeof(dir), "%s/%s", tty_class_dir, ttyname ) ;
+	if ( BAD( read_sysfs_string( dir, "dev", numbers, sizeof(numbers) ) ) || sscanf( numbers, "%u:%u", &maj, &min ) != 2 ) {
+		return gbBAD ;
+	}
+	rdev = makedev( maj, min ) ;
+
+	snprintf( devnode, len, "/dev/%s", ttyname ) ;
+	if ( devnode_matches( devnode, rdev ) ) {
+		return gbGOOD ;
+	}
+
+	for ( i = 0 ; i < sizeof(search_dirs) / sizeof(search_dirs[0]) ; ++i ) {
+		DIR * d = opendir( search_dirs[i] ) ;
+		struct dirent * de ;
+		int found = 0 ;
+		if ( d == NULL ) {
+			continue ;
+		}
+		while ( (de = readdir(d)) != NULL ) {
+			if ( de->d_name[0] == '.' ) {
+				continue ;
+			}
+			if ( snprintf( devnode, len, "%s/%s", search_dirs[i], de->d_name ) >= (int) len ) {
+				continue ;
+			}
+			if ( devnode_matches( devnode, rdev ) ) {
+				found = 1 ;
+				break ;
+			}
+		}
+		closedir(d) ;
+		if ( found ) {
+			return gbGOOD ;
+		}
+	}
+	return gbBAD ;
 }
 
 static const struct usbserial_id * USBSerial_match( const char * usbdir )
