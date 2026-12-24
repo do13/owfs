@@ -1,4 +1,85 @@
-[![build](https://github.com/owfs/owfs/workflows/build/badge.svg)](https://github.com/owfs/owfs/actions?query=workflow%3Abuild)
+[![build](https://github.com/do13/owfs/actions/workflows/build.yml/badge.svg)](https://github.com/do13/owfs/actions/workflows/build.yml)
+[![deb packages](https://github.com/do13/owfs/actions/workflows/deb.yml/badge.svg)](https://github.com/do13/owfs/actions/workflows/deb.yml)
+
+# About this fork
+
+This is [do13/owfs](https://github.com/do13/owfs), a fork of
+[owfs/owfs](https://github.com/owfs/owfs) with these additions:
+
+- **USB serial hotplug** (`--usbserial=scan`, Linux): known USB serial bus
+  masters are detected when they are plugged in and removed with all their
+  channels when they are unplugged. No device name in the configuration,
+  no restart after a replug. Currently known: PBM01-USB (Elaborated Networks).
+- **Extended PBM protocol** for PBM firmware 0.154 and newer: reset, match
+  ROM and data in one command, the whole directory in one request. Short
+  accesses get 3 to 5 times faster. Older firmware keeps the old protocol.
+  Detection also handles the PBM bootloader after a restart.
+- **Fixes**: use-after-free when a bus master is removed at runtime, port
+  leaks in the PBM driver.
+
+## Packages
+
+Signed APT repository for Debian 12 (bookworm), 13 (trixie) and Ubuntu
+22.04 (jammy), 24.04 (noble), 26.04 (resolute), amd64 and arm64. The packages
+are the distributions' own owfs packages plus the changes of this fork, with a
+higher version, so `apt upgrade` keeps them.
+
+```sh
+sudo curl -fsSL -o /usr/share/keyrings/owfs-do13-archive-keyring.gpg \
+    https://do13.github.io/owfs/owfs-do13-archive-keyring.gpg
+. /etc/os-release
+sudo tee /etc/apt/sources.list.d/owfs-do13.sources <<EOF
+Types: deb
+URIs: https://do13.github.io/owfs
+Suites: $VERSION_CODENAME
+Components: main
+Signed-By: /usr/share/keyrings/owfs-do13-archive-keyring.gpg
+EOF
+sudo apt update
+sudo apt install owserver ow-shell
+```
+
+Signing key fingerprint: `F49C 8232 30F2 32C4 E5A2 163F 3772 D144 4355 AFC3`
+(check with `gpg --show-keys /usr/share/keyrings/owfs-do13-archive-keyring.gpg`).
+More at <https://do13.github.io/owfs/>. The packages are also attached to the
+[releases](https://github.com/do13/owfs/releases).
+
+## Scan options
+
+| Option | Meaning |
+|---|---|
+| `--usbserial=scan` | look for known USB serial bus masters every 5 seconds |
+| `--usbserial=scan:<seconds>` | the same with another interval |
+| `--pbm=scan`, `--pbm=scan:<seconds>` | the same as `--usbserial=scan` |
+| `--pbm=/dev/ttyUSB0` | as before: one PBM at a fixed device, no hotplug |
+
+On the command line:
+
+```sh
+owserver --usbserial=scan -p 4304
+owserver --usbserial=scan:10 -p 4304 --foreground --error_level=3   # watch it work
+owdir -s 4304 /      # devices of all channels; bus.1, bus.2, ... per channel
+```
+
+With the packaged service, in `/etc/owfs.conf` (instead of the `FAKE` line):
+
+```
+server: usbserial = scan
+server: port = localhost:4304
+```
+
+Then `sudo systemctl restart owserver`. The user that runs owserver needs
+read and write access to `/dev/ttyUSB*`. The packaged service runs as root;
+for another user use the group `dialout`.
+
+With `--error_level=3` each event is logged, for example:
+
+```
+CONNECT: USB serial scan: PBM at /dev/ttyUSB0 added
+CONNECT: USB serial scan: device ... disappeared, removing its bus master
+```
+
+---
 
 # This is OWFS — the one-wire filesystem.
 
