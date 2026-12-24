@@ -139,6 +139,7 @@ struct master_pbm {
 	unsigned int version;
 	unsigned int serial_number;
 	struct connection_in *head;
+	GOOD_OR_BAD (*directory) (struct device_search *, struct connection_in *);
 };
 
 // W1 (kernel) "device" 

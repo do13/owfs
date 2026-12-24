@@ -22,6 +22,15 @@
 #define MAX_PBM_VERSION_LENGTH	36
 #define MAX_SERIAL	8
 #define PBM_FIFO_SIZE LINK_FIFO_SIZE
+#define PBM_SEND_SIZE      32	// bytes per 'b'/'j' command, all firmware versions
+#define PBM_SEND_SIZE_EXT  64	// bytes per extended \b / \S command (firmware >= 0.154)
+
+/* Extended commands (backslash prefix) from firmware 0.154 on. They first
+   appeared in 0.150, but 0.150-0.153 were never shipped and have a 64 byte
+   receive FIFO, too small for the 64 data bytes per command used here.
+   0.154 has a 256 byte FIFO and answers '!' if it overflows anyway. */
+#define PBM_EXT_VERSION(major, minor)	( (major) > 0 || (minor) >= 154 )
+#define PBM_IS_EXTENDED(in)	PBM_EXT_VERSION( (in)->master.pbm.version >> 16, (in)->master.pbm.version & 0xFFFF )
 
 static RESET_TYPE PBM_reset(const struct parsedname *pn);
 static enum search_status PBM_next_both(struct device_search *ds, const struct parsedname *pn);
@@ -34,9 +43,10 @@ static void PBM_close(struct connection_in *in) ;
 
 static void PBM_setroutines(struct connection_in *in);
 
-static RESET_TYPE PBM_reset_in(struct connection_in * in);
 static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in) ;
 static GOOD_OR_BAD PBM_version(struct connection_in * in, char* type_string);
+static GOOD_OR_BAD PBM_version_wake(struct connection_in * in, char* type_string);
+static void PBM_wait_bootloader(struct connection_in * in);
 
 static void PBM_set_baud(struct connection_in * in) ;
 static GOOD_OR_BAD PBM_read(BYTE * buf, size_t size, struct connection_in * in);
@@ -49,6 +59,15 @@ static GOOD_OR_BAD PBM_readback_data( BYTE * resp, const size_t size, struct con
 
 static void PBM_flush( struct connection_in * in ) ;
 static void PBM_slurp(struct connection_in *in);
+
+// improved communication with firmware >= 0.154
+static RESET_TYPE PBM_reset_ext(const struct parsedname *pn);
+static GOOD_OR_BAD PBM_select(const struct parsedname *pn);
+static GOOD_OR_BAD PBM_select_and_sendback(const BYTE * data, BYTE * resp, const size_t len, const struct parsedname *pn);
+static GOOD_OR_BAD PBM_sendback_data_ext(const BYTE * data, BYTE * resp, const size_t len, const struct parsedname *pn);
+static GOOD_OR_BAD PBM_directory_ext(struct device_search *ds, struct connection_in * in);
+static GOOD_OR_BAD PBM_eval_select_resp(BYTE resp, struct connection_in * in);
+static void PBM_use_extended(struct connection_in * in);
 
 static void PBM_setroutines(struct connection_in *in)
 {
@@ -69,6 +88,7 @@ static void PBM_setroutines(struct connection_in *in)
 	in->iroutines.verify = NO_VERIFY_ROUTINE ;
 	in->iroutines.flags = ADAP_FLAG_no2409path | ADAP_FLAG_no2404delay | ADAP_FLAG_unlock_during_delay;
 	in->bundling_length = PBM_FIFO_SIZE;
+	in->master.pbm.directory = PBM_directory;
 }
 
 #define PBM_string(x)  ((BYTE *)(x))
@@ -125,7 +145,7 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	struct port_in * pin = in->pown ;
 	unsigned int serial_number = 0;
 	unsigned int majorvers = 0, minorvers = 0;
-	size_t actual_size;
+	SIZE_OR_ERROR actual_size;
 	/* Set up low-level routines */
 	PBM_setroutines(in);
 	pin->timeout.tv_sec = Globals.timeout_serial ;
@@ -140,7 +160,7 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	UT_delay(100) ; // based on http://morpheus.wcf.net/phpbb2/viewtopic.php?t=89&sid=3ab680415917a0ebb1ef020bdc6903ad
 	PBM_slurp( in ) ;
 
-	if ( BAD( PBM_version(in, tmp) )) {
+	if ( BAD( PBM_version_wake(in, tmp) )) {
 		COM_close(in) ;
 		LEVEL_DEFAULT("PBM detection error");
 		return gbBAD;
@@ -164,7 +184,8 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	/* 1W PBM (3 Port) [xxxxxxxx]*/
 	LEVEL_DEBUG("Checking PBM advanced infos");
 
-	actual_size = COM_read_with_timeout(PBM_string((tmp)), sizeof(tmp), in);
+	memset( tmp, 0, sizeof(tmp) ) ;
+	actual_size = COM_read_with_timeout(PBM_string((tmp)), sizeof(tmp)-1, in);
 	if ( actual_size <= 0) {
 		COM_close(in) ;
 		LEVEL_DEBUG("No answer from device!!!");
@@ -181,6 +202,15 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	in->master.pbm.serial_number = serial_number;
 	in->master.pbm.version = (majorvers<<16) | minorvers;
 
+	if ( PBM_IS_EXTENDED(in) ) {
+		LEVEL_DEBUG("PBM firmware %u.%u: using extended commands", majorvers, minorvers);
+		/* set before the channels are added: they are copied from this connection */
+		PBM_use_extended(in);
+		/* stay at 115200: at 230400 the firmware loses chars of long commands,
+		   because it blocks interrupts for every 1-Wire bit (about 75 us) while
+		   a char arrives every 43 us. The 1-Wire bus is the limit anyway. */
+	}
+
 	for (i = 1; i < 3; ++i) {
 		LEVEL_DEBUG("Trying to add PBM port: %d",i);
 		struct connection_in * added = AddtoPort(in->pown);
@@ -193,6 +223,54 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	}
 
 	return gbGOOD;
+}
+
+/* Improved communication functions for firmware >= 0.154 */
+static void PBM_use_extended(struct connection_in * in)
+{
+	in->iroutines.flags |= ADAP_FLAG_bundle;
+	in->iroutines.reset = PBM_reset_ext;
+	in->iroutines.select = PBM_select;
+	in->iroutines.select_and_sendback = PBM_select_and_sendback;
+	in->iroutines.sendback_data = PBM_sendback_data_ext;
+	in->master.pbm.directory = PBM_directory_ext;
+}
+
+/* After a reset the PBM starts its bootloader, which waits for commands
+   and starts the firmware only after about 1 s without input; every char
+   received meanwhile keeps it waiting. The firmware restarts on a BREAK,
+   and also on any char sent at 9600 baud while it runs at 19200 or more
+   (it sees 0x00 with a framing error). So after power-up, replug or a
+   left-over higher rate the first version request gets no answer. */
+#define PBM_BOOTLOADER_WAIT_MS 1200
+#define PBM_FIRST_ANSWER_US 500000	// the version answer takes about 30 ms at 9600 baud
+
+static void PBM_wait_bootloader(struct connection_in * in)
+{
+	UT_delay(PBM_BOOTLOADER_WAIT_MS) ;	// stay silent until the firmware runs
+	PBM_slurp(in) ;
+	PBM_flush(in) ;
+}
+
+/* Request the version; if there is no answer, let the bootloader start the
+   firmware and ask once more */
+static GOOD_OR_BAD PBM_version_wake(struct connection_in * in, char* type_string)
+{
+	struct port_in * pin = in->pown ;
+	struct timeval timeout = pin->timeout ;
+	GOOD_OR_BAD ret ;
+
+	pin->timeout.tv_sec = 0 ;
+	pin->timeout.tv_usec = PBM_FIRST_ANSWER_US ;
+	ret = PBM_version(in, type_string) ;
+	pin->timeout = timeout ;
+	if ( GOOD(ret) ) {
+		return gbGOOD ;
+	}
+
+	LEVEL_DEBUG("PBM: no answer, waiting for the bootloader to start the firmware");
+	PBM_wait_bootloader(in) ;
+	return PBM_version(in, type_string) ;
 }
 
 static GOOD_OR_BAD PBM_version(struct connection_in * in, char* type_string)
@@ -227,12 +305,13 @@ static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
 	pin->baud = B9600;
 
 	RETURN_BAD_IF_BAD( COM_open(in->master.pbm.head ) ) ;
-	if ( BAD( PBM_version(in, NULL) )) {
+	if ( BAD( PBM_version_wake(in, NULL) )) {
 		COM_close(in->master.pbm.head) ;
 		LEVEL_DEFAULT("PBM: detection error");
 		return gbBAD;
 	}
 
+	// same rate as chosen at detection, also for the extended commands
 	pin->baud = B115200;
 	PBM_set_baud(in);
 	return gbGOOD;
@@ -255,8 +334,10 @@ static void PBM_set_baud(struct connection_in * in)
 	// Find rate parameter
 	switch ( pin->baud ) {
 		case B9600:
+			// the BREAK restarts the PBM: it comes back at 9600 baud
 			COM_break(in) ;
-			PBM_flush(in);
+			COM_change(in) ;
+			PBM_wait_bootloader(in) ;
 			return ;
 		case B19200:
 			speed_code = "," ;
@@ -321,13 +402,33 @@ static GOOD_OR_BAD PBM_SelectChannel(struct connection_in * in)
 	return gbGOOD ;
 }
 
-static RESET_TYPE PBM_reset(const struct parsedname *pn)
+// Evaluate response from master and map into OWFS codes
+static RESET_TYPE PBM_eval_reset_resp(BYTE resp, struct connection_in * in)
 {
-	return PBM_reset_in(pn->selected_connection);
+	switch (resp) {
+
+	case 'P':
+		in->AnyDevices = anydevices_yes;
+		return BUS_RESET_OK;
+	case 'N':
+		in->AnyDevices = anydevices_no;
+		return BUS_RESET_OK;
+	case 'S':
+		return BUS_RESET_SHORT;
+	case 'V':	// line connected with VCC
+	case 'Q':	// error supplying VCC
+		LEVEL_CONNECT("PBM reports bus problem '%c' on channel %d", resp, in->channel + 1);
+		return BUS_RESET_SHORT;
+	default:
+		LEVEL_DEBUG("Unknown PBM response %c", resp);
+		PBM_slurp(in);
+		return BUS_RESET_ERROR;
+	}
 }
 
-static RESET_TYPE PBM_reset_in(struct connection_in * in)
+static RESET_TYPE PBM_reset(const struct parsedname *pn)
 {
+	struct connection_in * in = pn->selected_connection;
 	BYTE resp[1+in->CRLF_size];
 
 	if (in->changed_bus_settings > 0) {
@@ -341,27 +442,44 @@ static RESET_TYPE PBM_reset_in(struct connection_in * in)
 		return BUS_RESET_ERROR ;
 	};
 	
-	if ( BAD(PBM_write(PBM_string("r"), 1, in) || BAD( PBM_read(resp, 1, in))) ) {
+	if ( BAD( PBM_write(PBM_string("r"), 1, in) ) || BAD( PBM_read(resp, 1, in) ) ) {
 		LEVEL_DEBUG("Error resetting PBM device");
 		PBM_slurp(in);
 		return BUS_RESET_ERROR;
 	}
 
-	switch (resp[0]) {
+	// Evaluate response
+	return PBM_eval_reset_resp(resp[0], in);
+}
 
-	case 'P':
-		in->AnyDevices = anydevices_yes;
-		return BUS_RESET_OK;
-	case 'N':
-		in->AnyDevices = anydevices_no;
-		return BUS_RESET_OK;
-	case 'S':
-		return BUS_RESET_SHORT;
-	default:
-		LEVEL_DEBUG("Unknown PBM response %c", resp[0]);
+static RESET_TYPE PBM_reset_ext(const struct parsedname *pn)
+{
+	struct connection_in * in = pn->selected_connection;
+	BYTE resp[1+in->CRLF_size];
+	BYTE buf[4];
+
+	if (in->changed_bus_settings > 0) {
+		--in->changed_bus_settings ;
+		PBM_set_baud(in);	// reset paramters
+	} else {
+		PBM_flush(in);
+	}
+
+	LEVEL_DEBUG("PBM channel: %d",in->channel);
+
+	buf[0] = '\\';			//put in extended mode
+	buf[1] = 'S';			//put in select cmd
+	buf[2] = '1' + in->channel;	//put in channel
+	buf[3] = '\r';			//end
+
+	if ( BAD( PBM_write(buf, 4, in) ) || BAD( PBM_read(resp, 1, in) ) ) {
+		LEVEL_DEBUG("Error resetting PBM device");
 		PBM_slurp(in);
 		return BUS_RESET_ERROR;
 	}
+
+	// Evaluate response
+	return PBM_eval_reset_resp(resp[0], in);
 }
 
 static enum search_status PBM_next_both(struct device_search *ds, const struct parsedname *pn)
@@ -378,7 +496,8 @@ static enum search_status PBM_next_both(struct device_search *ds, const struct p
 	}
 
 	if (ds->index == -1) {
-		if ( BAD(PBM_directory(ds, in)) ) {
+		/* Call version specific directoy function */
+		if ( BAD(in->master.pbm.directory(ds, in)) ) {
 			return search_error;
 		}
 	}
@@ -458,6 +577,32 @@ static GOOD_OR_BAD PBM_search_type(struct device_search *ds, struct connection_i
 	return gbGOOD ;
 }
 
+// parse sn, check crc and add into directory
+static GOOD_OR_BAD PBM_directory_add_sn(struct device_search *ds, ASCII * resp)
+{
+	BYTE sn[SERIAL_NUMBER_SIZE];
+
+	sn[7] = string2num(&resp[0]);
+	sn[6] = string2num(&resp[2]);
+	sn[5] = string2num(&resp[4]);
+	sn[4] = string2num(&resp[6]);
+	sn[3] = string2num(&resp[8]);
+	sn[2] = string2num(&resp[10]);
+	sn[1] = string2num(&resp[12]);
+	sn[0] = string2num(&resp[14]);
+	LEVEL_DEBUG("SN found: " SNformat, SNvar(sn));
+
+	// CRC check
+	if (CRC8(sn, SERIAL_NUMBER_SIZE) || (sn[0] == 0x00)) {
+		LEVEL_DEBUG("BAD family or CRC8");
+		// remember error and read the rest
+		return gbBAD;
+	} else {
+		DirblobAdd(sn, &(ds->gulp) );
+	}
+	return gbGOOD;
+}
+
 /************************************************************************/
 /*									*/
 /*	PBM_directory: searches the Directory stores it in a dirblob	*/
@@ -503,12 +648,21 @@ static GOOD_OR_BAD PBM_directory(struct device_search *ds, struct connection_in 
 			// pass through
 			__attribute__ ((fallthrough));
 		case 'N':
-			// remove extra 2 bytes
+			// the CRLF was read together with the first character
 			LEVEL_DEBUG("PBM returned E or N: Empty bus");
 			if (ds->search != _1W_CONDITIONAL_SEARCH_ROM) {
 				in->AnyDevices = anydevices_no;
 			}
 			return gbGOOD ;
+		case 'R':
+			// search data error (firmware >= 0.153). In a conditional search
+			// it is also the answer when no device is in alarm state.
+			if (ds->search == _1W_CONDITIONAL_SEARCH_ROM) {
+				LEVEL_DEBUG("PBM returned R: No devices in alarm");
+				return gbGOOD ;
+			}
+			LEVEL_DEBUG("PBM returned R: search data error");
+			return gbBAD ;
 		default:
 			break ;
 	}
@@ -533,25 +687,8 @@ static GOOD_OR_BAD PBM_directory(struct device_search *ds, struct connection_in 
 
 	/* Join the loop after the first query -- subsequent handled differently */
 	while ((resp[0] == '+') || (resp[0] == '-') || (resp[0] == '*')) {
-		BYTE sn[SERIAL_NUMBER_SIZE];
 
-		sn[7] = string2num(&resp[2]);
-		sn[6] = string2num(&resp[4]);
-		sn[5] = string2num(&resp[6]);
-		sn[4] = string2num(&resp[8]);
-		sn[3] = string2num(&resp[10]);
-		sn[2] = string2num(&resp[12]);
-		sn[1] = string2num(&resp[14]);
-		sn[0] = string2num(&resp[16]);
-		LEVEL_DEBUG("SN found: " SNformat, SNvar(sn));
-
-		// CRC check
-		if (CRC8(sn, SERIAL_NUMBER_SIZE) || (sn[0] == 0x00)) {
-			LEVEL_DEBUG("BAD family or CRC8");
-			return gbBAD;
-		}
-
-		DirblobAdd(sn,  &(ds->gulp) );
+		RETURN_BAD_IF_BAD(PBM_directory_add_sn(ds, &resp[2]));
 
 		switch (resp[0]) {
 		case '+':
@@ -574,6 +711,115 @@ static GOOD_OR_BAD PBM_directory(struct device_search *ds, struct connection_in 
 	}
 
 	return gbGOOD;
+}
+
+/* Extended version, does not poll for further id's */
+static GOOD_OR_BAD PBM_directory_ext(struct device_search *ds, struct connection_in * in)
+{
+	char resp[DEVICE_LENGTH+COMMA_LENGTH+PLUS_LENGTH+in->CRLF_size];
+	BYTE buf[10];
+	GOOD_OR_BAD crcerr = gbGOOD;
+	int poll_devs = 1;
+
+	DirblobClear( &(ds->gulp) );
+
+	LEVEL_DEBUG("PBM channel: %d",in->channel);
+
+	buf[0] = '\\';
+	buf[1] = ds->search == _1W_CONDITIONAL_SEARCH_ROM ? 'F' : 'f';
+	buf[2] = '1' + in->channel;
+
+	// send the first search
+	RETURN_BAD_IF_BAD(PBM_write(buf, 3, in)) ;
+
+	//One needs to check the first character returned.
+	//If nothing is found, the master will timeout rather then have a quick
+	//return.  This happens when looking at the alarm directory and
+	//there are no alarms pending
+	//So we grab the first character and check it.  If not an E leave it
+	//in the resp buffer and get the rest of the response from the PBM
+	//device
+
+	RETURN_BAD_IF_BAD(PBM_read(PBM_string(resp), 1, in)) ;
+
+	switch (resp[0]) {
+		case 'E':
+			LEVEL_DEBUG("PBM returned E: No devices in alarm");
+			// pass through
+			__attribute__ ((fallthrough));
+		case 'N':
+			// the CRLF was read together with the first character
+			LEVEL_DEBUG("PBM returned E or N: Empty bus");
+			if (ds->search != _1W_CONDITIONAL_SEARCH_ROM) {
+				in->AnyDevices = anydevices_no;
+			}
+			return gbGOOD ;
+		case 'R':
+			// search data error (firmware >= 0.153). In a conditional search
+			// it is also the answer when no device is in alarm state.
+			if (ds->search == _1W_CONDITIONAL_SEARCH_ROM) {
+				LEVEL_DEBUG("PBM returned R: No devices in alarm");
+				return gbGOOD ;
+			}
+			LEVEL_DEBUG("PBM returned R: search data error");
+			return gbBAD ;
+		default:
+			break ;
+	}
+
+	if ( BAD(PBM_read(PBM_string(&resp[1+in->CRLF_size]), DEVICE_LENGTH+COMMA_LENGTH+PLUS_LENGTH-1-in->CRLF_size, in)) ) {
+		return gbBAD;
+	}
+//	Debug_Bytes( "PBM returned", resp, DEVICE_LENGTH+COMMA_LENGTH+PLUS_LENGTH) ;
+	// Check if we should start scanning
+	switch (resp[0]) {
+		case '*':
+		case '-':
+		case '+':
+			if (ds->search != _1W_CONDITIONAL_SEARCH_ROM) {
+				in->AnyDevices = anydevices_yes;
+			}
+			break;
+		default:
+			LEVEL_DEBUG("PBM_search unrecognized case");
+			return gbBAD;
+	}
+
+	/* Join the loop after the first query -- subsequent handled differently */
+	while (poll_devs) {
+		// parse sn, check crc and add into directory
+		crcerr |= PBM_directory_add_sn(ds, &resp[2]);
+
+		switch (resp[0]) {
+			case '+':
+				// get next element: first marker and CRLF only, the firmware
+				// ends the list with a short "R" if the search fails midway
+				if ( BAD(PBM_read(PBM_string(resp), 1, in)) ) {
+					return gbBAD;
+				}
+				if ( resp[0] == 'R' || resp[0] == 'N' ) {
+					LEVEL_DEBUG("PBM search aborted with %c", resp[0]);
+					return gbBAD;
+				}
+				if ( BAD(PBM_read(PBM_string(&resp[1+in->CRLF_size]), DEVICE_LENGTH+COMMA_LENGTH+PLUS_LENGTH-1-in->CRLF_size, in)) ) {
+					return gbBAD;
+				}
+//				Debug_Bytes( "PBM returned", resp, DEVICE_LENGTH+COMMA_LENGTH+PLUS_LENGTH) ;
+				break;
+			case '-':
+				// no more devices detected
+			case '*':
+				// More devices detected
+				poll_devs = 0;
+				break;
+			default:
+				poll_devs = 0;
+				crcerr = gbBAD;
+				break;
+		}
+	}
+
+	return crcerr;
 }
 
 static void PBM_close(struct connection_in *in)
@@ -651,18 +897,40 @@ static GOOD_OR_BAD PBM_PowerBit(const BYTE data, BYTE * resp, const UINT delay, 
 	return gbGOOD;
 }
 
+// Evaluate the status character of a select (\S with ROM id): only 'P' (presence) is good
+static GOOD_OR_BAD PBM_eval_select_resp(BYTE resp, struct connection_in * in)
+{
+	switch (resp) {
+	case 'P':
+		in->AnyDevices = anydevices_yes;
+		return gbGOOD;
+	case 'N':
+		in->AnyDevices = anydevices_no;
+		LEVEL_DEBUG("PBM select: no presence pulse");
+		return gbBAD;
+	case 'S':	// line shorted
+	case 'V':	// line connected with VCC
+	case 'Q':	// error supplying VCC
+		STAT_ADD1_BUS(e_bus_short_errors, in);
+		LEVEL_CONNECT("PBM select: bus problem '%c' on channel %d", resp, in->channel + 1);
+		return gbBAD;
+	default:
+		LEVEL_DEBUG("PBM select: unknown response %c", resp);
+		PBM_slurp(in);
+		return gbBAD;
+	}
+}
 
 //  _sendback_data
 //  Send data and return response block
 //  return 0=good
-#define PBM_SEND_SIZE  32
 static GOOD_OR_BAD PBM_sendback_data(const BYTE * data, BYTE * resp, const size_t size, const struct parsedname *pn)
 {
 	struct connection_in * in = pn->selected_connection ;
 	size_t left = size;
 	size_t location = 0 ;
 	BYTE buf[1+PBM_SEND_SIZE*2+1+1+in->CRLF_size] ;
-	
+
 	if (size == 0) {
 		return gbGOOD;
 	}
@@ -692,6 +960,107 @@ static GOOD_OR_BAD PBM_sendback_data(const BYTE * data, BYTE * resp, const size_
 	}
 	//Debug_Bytes( "PBM sendback get", resp, size) ;
 	return gbGOOD;
+}
+
+//  _sendback_data
+//  Send data and return response block
+//  return 0=good
+static GOOD_OR_BAD PBM_sendback_data_ext(const BYTE * data, BYTE * resp, const size_t size, const struct parsedname *pn)
+{
+	struct connection_in * in = pn->selected_connection ;
+	size_t left = size;
+	size_t location = 0 ;
+	BYTE buf[3+PBM_SEND_SIZE_EXT*2+1+in->CRLF_size] ;	// \b, channel, data, CR
+
+	if (size == 0) {
+		return gbGOOD;
+	}
+
+	//Debug_Bytes( "PBM sendback send", data, size) ;
+	while (left > 0) {
+		// Loop through taking only PBM_SEND_SIZE_EXT bytes at a time
+		size_t this_length = (left > PBM_SEND_SIZE_EXT) ? PBM_SEND_SIZE_EXT : left;
+		size_t this_length2 = 2 * this_length ; // doubled for switch from hex to ascii
+
+		buf[0] = '\\';			//put in extended mode
+		buf[1] = 'b';			//put in byte mode
+		buf[2] = '1' + in->channel;	//put in channel
+		bytes2string((char *) &buf[3], &data[location], this_length); // load in data as ascii data
+		buf[3+this_length2] = '\r';	// take out of byte mode
+
+		// send to PBM
+		RETURN_BAD_IF_BAD(PBM_write(buf, 1+this_length2+3, in) ) ;
+
+		// read back
+		RETURN_BAD_IF_BAD( PBM_readback_data(buf, this_length2, in) ) ;
+
+		// place data (converted back to hex) in resp
+		string2bytes((char *) buf, &resp[location], this_length);
+		left -= this_length;
+		location += this_length ;
+	}
+	//Debug_Bytes( "PBM sendback get", resp, size) ;
+	return gbGOOD;
+}
+
+//  _select_and_sendback
+//  Select, Send data and return response block
+//  return 0=good
+static GOOD_OR_BAD PBM_select_and_sendback(const BYTE * data, BYTE * resp, const size_t len, const struct parsedname *pn)
+{
+	struct connection_in * in = pn->selected_connection ;
+	size_t this_length = (len > PBM_SEND_SIZE_EXT) ? PBM_SEND_SIZE_EXT : len;
+	size_t this_length2 = 2 * this_length ; // doubled for switch from hex to ascii
+	size_t offset = 3 + 2 * SERIAL_NUMBER_SIZE; // \S, channel, ROM id as ascii
+	// command: offset + data + '\r'   answer: status + data + CRLF
+	BYTE buf[3 + 2*SERIAL_NUMBER_SIZE + 2*PBM_SEND_SIZE_EXT + 1 + in->CRLF_size] ;
+
+	LEVEL_DEBUG("PBM channel: %d",in->channel);
+
+	if ( pn->selected_device == NO_DEVICE || pn->selected_device == DeviceThermostat ) {
+		// no ROM id to match (e.g. skip ROM for all devices): reset, then plain data
+		RETURN_BAD_IF_BAD( PBM_select(pn) ) ;
+		return PBM_sendback_data_ext(data, resp, len, pn) ;
+	}
+
+	buf[0] = '\\';			//Extended command
+	buf[1] = 'S';
+	buf[2] = '1' + in->channel;
+	bytes2string((char *) &buf[3],  pn->sn, SERIAL_NUMBER_SIZE); // load in data as ascii data
+	bytes2string((char *) &buf[offset], data, this_length); // load in data as ascii data
+	buf[offset+this_length2] = '\r';	// take out of select mode
+
+	RETURN_BAD_IF_BAD(PBM_write(buf, offset+this_length2+1, in) ) ;
+
+	// read back: status character, then the data
+	RETURN_BAD_IF_BAD( PBM_readback_data(buf, 1+this_length2, in) ) ;
+	RETURN_BAD_IF_BAD( PBM_eval_select_resp(buf[0], in) ) ;
+	string2bytes((char *) &buf[1], resp, this_length);
+
+	// rest of a long transaction: device stays selected, channel given explicitly
+	return PBM_sendback_data_ext( &data[this_length], &resp[this_length], len-this_length, pn ) ;
+}
+
+static GOOD_OR_BAD PBM_select(const struct parsedname *pn)
+{
+	struct connection_in * in = pn->selected_connection ;
+	BYTE buf[3+2*SERIAL_NUMBER_SIZE+1+in->CRLF_size] ;	// \S, channel, ROM id, CR
+
+	if ( pn->selected_device == NO_DEVICE || pn->selected_device == DeviceThermostat ) {
+		// reset only, like the generic BUS_select
+		return PBM_reset_ext(pn)==BUS_RESET_OK ? gbGOOD : gbBAD ;
+	}
+
+	buf[0] = '\\';			//Extended command
+	buf[1] = 'S';
+	buf[2] = '1' + in->channel;
+	bytes2string((char *) &buf[3],  pn->sn, SERIAL_NUMBER_SIZE); // load in data as ascii data
+	buf[3+2*SERIAL_NUMBER_SIZE] = '\r';
+	RETURN_BAD_IF_BAD(PBM_write(buf, 3+2*SERIAL_NUMBER_SIZE+1, in) ) ;
+
+	// read back the status character
+	RETURN_BAD_IF_BAD( PBM_readback_data(buf, 1, in) ) ;
+	return PBM_eval_select_resp(buf[0], in) ;
 }
 
 //  _sendback_bits
@@ -743,6 +1112,13 @@ static GOOD_OR_BAD PBM_readback_data( BYTE * buf, const size_t size, struct conn
 {
 	// read back
 	RETURN_BAD_IF_BAD( PBM_read(buf, size, in) ) ;
+	// '!' never belongs to an answer: the firmware (>= 0.154) dropped
+	// the command because its receive buffer overflowed
+	if ( memchr( buf, '!', size + in->CRLF_size ) != NULL ) {
+		LEVEL_CONNECT("PBM receive buffer overflow, command dropped on channel %d", in->channel + 1);
+		PBM_slurp(in);
+		return gbBAD;
+	}
 	return gbGOOD;
 }
 
