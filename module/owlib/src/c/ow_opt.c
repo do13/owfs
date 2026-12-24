@@ -203,6 +203,8 @@ const struct option owopts_long[] = {
 	{"serial_flextime", no_argument, &Globals.serial_flextime, 1},
 	{"serial_regulartime", no_argument, &Globals.serial_flextime, 0},
 	{"serial_regular", no_argument, &Globals.serial_flextime, 0},
+	{"pbm_lowlatency", no_argument, &Globals.pbm_lowlatency, 1},
+	{"pbm_stdlatency", no_argument, &Globals.pbm_lowlatency, 0},
 	{ "no_hard", no_argument, &Globals.serial_hardflow, 0 }, // hardware flow control
 	{ "flow_none", no_argument, &Globals.serial_hardflow, 0 }, // hardware flow control
 	{ "no_hardflow", no_argument, &Globals.serial_hardflow, 0 }, // hardware flow control

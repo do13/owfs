@@ -201,6 +201,7 @@ void ow_help_device(void)
 	"  --pbm=dev   Power Bus Master (PBM) with serial address\n"
 	"  --usbserial=scan[:sec]  Hotplug: detect known USB serial bus masters (PBM, ...) (Linux)\n"
 	"  --pbm=scan[:sec]        same as --usbserial=scan\n"
+	"  --pbm_lowlatency | --pbm_stdlatency  USB latency 1 ms (default, faster) or FTDI default\n"
 	"  --HA3=dev       Serial HA3 bus master\n"
 	"  --HA4B=dev      Serial HA4B bus master\n"
 	"  --HA5=dev:ah     Serial HA5 bus master Channel a and h ( of a-z))\n"
