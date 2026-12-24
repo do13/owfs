@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-14, macos-15]
+        os: [ubuntu-22.04, ubuntu-24.04]
         cc: [""]
         include:
         # SWIG >= 4.1 generates PHP bindings for PHP 8 only
@@ -33,9 +33,6 @@ jobs:
     - name: install dependencies on Linux
       if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libfuse-dev swig uthash-dev tcl-dev python3-dev libftdi1-dev libavahi-client-dev check
-    - name: install dependendencies on macOS
-      if: runner.os == 'macOs'
-      run: brew install autoconf automake libtool pkg-config swig libftdi check
     - name: bootstrap
       run: ./bootstrap
     - name: configure
