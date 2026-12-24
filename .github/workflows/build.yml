@@ -14,6 +14,9 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04, macos-14, macos-15]
         cc: [""]
         include:
+        # SWIG >= 4.1 generates PHP bindings for PHP 8 only
+        - os: ubuntu-22.04
+          php: "7.4"
         # clang on ubuntu-24.04
         - os: ubuntu-24.04
           cc: CC=clang
@@ -26,7 +29,7 @@ jobs:
     - name: Setup PHP
       uses: shivammathur/setup-php@v2
       with:
-          php-version: "7.4"
+          php-version: ${{ matrix.php || '8.3' }}
     - name: install dependencies on Linux
       if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libfuse-dev swig uthash-dev tcl-dev python3-dev libftdi1-dev libavahi-client-dev check
@@ -68,7 +71,7 @@ jobs:
     - name: Setup PHP
       uses: shivammathur/setup-php@v2
       with:
-          php-version: "7.4"
+          php-version: "8.3"   # ubuntu-latest has SWIG >= 4.1, PHP 8 only
     - name: install dependencies on Linux
       if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libfuse-dev swig uthash-dev tcl-dev python3-dev libftdi1-dev libavahi-client-dev check
