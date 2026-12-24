@@ -166,6 +166,7 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 
 	actual_size = COM_read_with_timeout(PBM_string((tmp)), sizeof(tmp), in);
 	if ( actual_size <= 0) {
+		COM_close(in) ;
 		LEVEL_DEBUG("No answer from device!!!");
 		return gbBAD;
 	}
@@ -227,7 +228,7 @@ static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
 
 	RETURN_BAD_IF_BAD( COM_open(in->master.pbm.head ) ) ;
 	if ( BAD( PBM_version(in, NULL) )) {
-		COM_close(in) ;
+		COM_close(in->master.pbm.head) ;
 		LEVEL_DEFAULT("PBM: detection error");
 		return gbBAD;
 	}
