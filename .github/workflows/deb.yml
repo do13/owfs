@@ -1,0 +1,161 @@
+name: deb packages
+
+# Builds Debian/Ubuntu packages: the distribution's own owfs source package
+# plus the commits since upstream as patches (see packaging/deb/build-deb.sh).
+#
+# - every run: packages as workflow artifacts
+# - tag v<version>-usbserial<n>: GitHub release with the packages, and the
+#   signed APT repository on GitHub Pages (packaging/deb/make-repo.sh)
+# - manual run with "publish": APT repository without a release
+#
+# The repository is signed with the key in the secret APT_SIGNING_KEY
+# (ASCII-armored private key without passphrase).
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the APT repository on GitHub Pages'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*-usbserial*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.distro.name }} ${{ matrix.arch.name }}
+    runs-on: ${{ matrix.arch.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - { image: 'debian:bookworm', name: debian-bookworm }
+          - { image: 'debian:trixie',   name: debian-trixie }
+          - { image: 'ubuntu:22.04',    name: ubuntu-jammy }
+          - { image: 'ubuntu:24.04',    name: ubuntu-noble }
+          - { image: 'ubuntu:26.04',    name: ubuntu-26.04 }
+        arch:
+          - { name: amd64, runner: ubuntu-24.04 }
+          - { name: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the patches are generated from the history
+
+      - name: package revision
+        id: rev
+        run: |
+          # v3.2p4-usbserial3 -> 3, otherwise a pre-release number below 1
+          case "$GITHUB_REF_NAME" in
+            *-usbserial[0-9]*) echo "revision=${GITHUB_REF_NAME##*-usbserial}" >> "$GITHUB_OUTPUT" ;;
+            *)                 echo "revision=0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: build
+        run: |
+          mkdir -p out
+          docker run --rm \
+            -v "$PWD":/src:ro -v "$PWD/out":/out \
+            -e REVISION='${{ steps.rev.outputs.revision }}' \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            '${{ matrix.distro.image }}' sh /src/packaging/deb/build-deb.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-${{ matrix.distro.name }}-${{ matrix.arch.name }}
+          path: out/
+          if-no-files-found: error
+
+  repo:
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: debs-*
+          merge-multiple: true
+
+      - name: release archives
+        run: |
+          mkdir -p dist
+          for d in out/*/; do
+            d=${d%/}; n=${d#out/}
+            for a in $(ls "$d"/*.deb | sed -n 's/.*_\([a-z0-9]*\)\.deb$/\1/p' | sort -u | grep -v '^all$'); do
+              tar -czf "dist/owfs-usbserial_${n}_${a}.tar.gz" -C "$d" $(cd "$d" && ls *_"$a".deb *_all.deb 2>/dev/null | grep -v -- '-dbgsym_')
+            done
+          done
+          ( cd dist && sha256sum *.tar.gz > SHA256SUMS )
+          ls -l dist
+
+      - name: APT repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q reprepro
+          export GNUPGHOME="$(mktemp -d)"
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
+          sh packaging/deb/make-repo.sh out site "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          gpg --batch --yes --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
+          rm -rf "$GNUPGHOME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  pages:
+    needs: repo
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: repo
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            owfs with the USB serial bus master hotplug monitor (`--usbserial=scan`) and the
+            extended PBM protocol (firmware 0.154 and newer).
+            Built from the distributions' own owfs packages plus the patches of this repository.
+
+            Recommended: install from the APT repository, see
+            https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+
+            Or unpack the archive for your distribution and architecture and run
+            `sudo apt install ./owserver_*.deb ./libow-*.deb ./owfs-common_*.deb` (plus what else you need).
+            `SHA256SUMS.asc` is signed with the repository key.
