@@ -18,6 +18,12 @@
  * the program runs. When the USB device disappears, the port and all of its
  * channels are removed again.
  *
+ * On Linux the thread also listens to the kernel's uevents (netlink): a tty
+ * that appears or disappears triggers a scan right away, so a bus master is
+ * removed before requests run into timeouts. The periodic scan stays, for
+ * systems without uevents (e.g. containers) and because the device node may
+ * not be ready yet when the event comes.
+ *
  * Invoked by --usbserial=scan or --usbserial=scan:<seconds>
  * (--pbm=scan is an alias)
  *
@@ -34,6 +40,8 @@
 #ifdef __linux__
 
 #include <dirent.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
 
 static const char tty_class_dir[] = "/sys/class/tty" ;
 static char devices_dir[PATH_MAX] = "/sys/devices" ;
@@ -74,6 +82,8 @@ static void USBSerial_monitor_close(struct connection_in *in);
 static GOOD_OR_BAD usbserial_monitor_in_use(const struct connection_in * in_selected) ;
 static void * USBSerial_monitor_loop( void * v );
 static void USBSerial_scan(void) ;
+static FILE_DESCRIPTOR_OR_ERROR uevent_open(void) ;
+static int uevent_tty_changed( FILE_DESCRIPTOR_OR_ERROR fd ) ;
 static GOOD_OR_BAD USBSerial_examine( const char * ttyname, struct usbserial_found * found ) ;
 static GOOD_OR_BAD read_sysfs_string( const char * dir, const char * attr, char * buf, size_t len ) ;
 static GOOD_OR_BAD read_sysfs_hex( const char * dir, const char * attr, unsigned int * value ) ;
@@ -190,11 +200,21 @@ static void USBSerial_monitor_close(struct connection_in *in)
 	Test_and_Close_Pipe(in->master.usbserial_monitor.shutdown_pipe) ;
 }
 
+/* Delay after a uevent: unplugging sends several events, and udev needs a
+ * moment to create the device node and set its permissions */
+#define UEVENT_SETTLE_MS     300
+/* Retries at short intervals after an event, while a device cannot be added */
+#define UEVENT_RETRY_MS      1000
+#define UEVENT_RETRIES       5
+
 static void * USBSerial_monitor_loop( void * v )
 {
 	struct connection_in * in = v ;
 	FILE_DESCRIPTOR_OR_ERROR file_descriptor = in->master.usbserial_monitor.shutdown_pipe[fd_pipe_read] ;
+	FILE_DESCRIPTOR_OR_ERROR uevent_fd = uevent_open() ;
 	int interval = in->master.usbserial_monitor.scan_interval ;
+	int event_pending = 0 ;
+	int retries = 0 ;
 
 	DETACH_THREAD;
 
@@ -204,19 +224,121 @@ static void * USBSerial_monitor_loop( void * v )
 	do {
 		fd_set readset;
 		struct timeval tv = { interval, 0, };
+		int maxfd = file_descriptor ;
+		int ready ;
+
+		if ( event_pending ) {
+			tv.tv_sec = 0 ;
+			tv.tv_usec = UEVENT_SETTLE_MS * 1000 ;
+		} else if ( retries > 0 ) {
+			tv.tv_sec = UEVENT_RETRY_MS / 1000 ;
+			tv.tv_usec = ( UEVENT_RETRY_MS % 1000 ) * 1000 ;
+		}
 
 		FD_ZERO(&readset);
 		if ( FILE_DESCRIPTOR_VALID( file_descriptor ) ) {
 			FD_SET(file_descriptor, &readset);
 		}
+		if ( FILE_DESCRIPTOR_VALID( uevent_fd ) ) {
+			FD_SET(uevent_fd, &readset);
+			if ( uevent_fd > maxfd ) {
+				maxfd = uevent_fd ;
+			}
+		}
 
-		if ( select( file_descriptor+1, &readset, NULL, NULL, &tv ) != 0 ) {
-			break ; // shutdown (or error)
+		ready = select( maxfd+1, &readset, NULL, NULL, &tv ) ;
+		if ( ready < 0 ) {
+			if ( errno == EINTR ) {
+				continue ;
+			}
+			break ; // error
+		}
+		if ( ready > 0 && FILE_DESCRIPTOR_VALID( file_descriptor ) && FD_ISSET( file_descriptor, &readset ) ) {
+			break ; // shutdown
+		}
+		if ( ready > 0 ) {
+			// uevent: collect the burst of events, scan when it settled
+			if ( uevent_tty_changed( uevent_fd ) ) {
+				event_pending = 1 ;
+			}
+			continue ;
+		}
+
+		// timeout
+		if ( event_pending ) {
+			LEVEL_DEBUG("USB serial scan: tty added or removed") ;
+			event_pending = 0 ;
+			retries = UEVENT_RETRIES ;
+		} else if ( retries > 0 ) {
+			--retries ;
 		}
 		USBSerial_scan() ;
+		if ( failed_devices.count == 0 ) {
+			retries = 0 ; // nothing left to wait for
+		}
 	} while (1) ;
 
+	Test_and_Close( &uevent_fd ) ;
 	return VOID_RETURN ;
+}
+
+/* Socket for the kernel's uevents. FILE_DESCRIPTOR_BAD if not available,
+ * then only the periodic scan is used */
+static FILE_DESCRIPTOR_OR_ERROR uevent_open(void)
+{
+	struct sockaddr_nl addr ;
+	FILE_DESCRIPTOR_OR_ERROR fd = socket( AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT ) ;
+
+	if ( FILE_DESCRIPTOR_NOT_VALID( fd ) ) {
+		LEVEL_DEBUG("USB serial scan: no uevents (%s), scan only", strerror(errno) ) ;
+		return FILE_DESCRIPTOR_BAD ;
+	}
+	memset( &addr, 0, sizeof(addr) ) ;
+	addr.nl_family = AF_NETLINK ;
+	addr.nl_groups = 1 ; // kernel events
+	if ( bind( fd, (struct sockaddr *) &addr, sizeof(addr) ) != 0 ) {
+		LEVEL_DEBUG("USB serial scan: no uevents (%s), scan only", strerror(errno) ) ;
+		close( fd ) ;
+		return FILE_DESCRIPTOR_BAD ;
+	}
+	LEVEL_DEBUG("USB serial scan: listening to uevents") ;
+	return fd ;
+}
+
+/* Read all queued uevents. True if a tty was added or removed.
+ * Kernel format: "action@devpath\0KEY=value\0..." */
+static int uevent_tty_changed( FILE_DESCRIPTOR_OR_ERROR fd )
+{
+	char buf[8192] ;
+	int changed = 0 ;
+
+	while ( 1 ) {
+		struct sockaddr_nl from ;
+		socklen_t fromlen = sizeof(from) ;
+		ssize_t len = recvfrom( fd, buf, sizeof(buf)-1, 0, (struct sockaddr *) &from, &fromlen ) ;
+		char * p ;
+		int is_tty = 0 ;
+		int add_remove = 0 ;
+
+		if ( len <= 0 ) {
+			break ; // queue empty (EAGAIN) or error
+		}
+		if ( fromlen != sizeof(from) || from.nl_pid != 0 ) {
+			continue ; // not from the kernel
+		}
+		buf[len] = '\0' ;
+		for ( p = buf ; p < buf + len ; p += strlen(p) + 1 ) {
+			if ( strcmp( p, "SUBSYSTEM=tty" ) == 0 ) {
+				is_tty = 1 ;
+			} else if ( strcmp( p, "ACTION=add" ) == 0 || strcmp( p, "ACTION=remove" ) == 0 ) {
+				add_remove = 1 ;
+			}
+		}
+		if ( is_tty && add_remove ) {
+			changed = 1 ;
+		}
+	}
+	return changed ;
 }
 
 /* One complete pass: add new devices, remove vanished ones */
