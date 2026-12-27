@@ -27,11 +27,10 @@ GOOD_OR_BAD BUS_PowerByte(BYTE data, BYTE * resp, UINT delay, const struct parse
 	 * but others, like the DS2482-800 aren't completely independent
 	 * */
 	 
-	/* Very tricky -- we will release the port but not the channel 
-	 * so other threads can use the port's other channels
-	 * but we have to be careful of deadlocks
-	 * by fully releasing before relocking.
-	 * We are locking and releasing out of sequence
+	/* We release the port but not the channel during the delay,
+	 * so other threads can use the port's other channels.
+	 * Relocking just the port is safe because the lock order is
+	 * channel, then port (BUS_lock_in)
 	 * */
 
 	/* At the end, we need to relock because that's what the surrounding code expects 
@@ -65,9 +64,8 @@ GOOD_OR_BAD BUS_PowerByte(BYTE data, BYTE * resp, UINT delay, const struct parse
 			// other channels are accessible, but this channel is still locked
 			// delay
 			UT_delay(delay);
-			CHANNELUNLOCKIN(in); // have to release channel, too
-			// now need to relock for further work in transaction
-			BUSLOCKIN(in);
+			// lock the port again, the channel stayed locked (lock order channel, port)
+			PORTLOCKIN(in);
 		} else {
 			// send with no true power applied
 			ret = BUS_sendback_data(&data, resp, 1, pn);

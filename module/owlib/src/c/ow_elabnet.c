@@ -920,10 +920,9 @@ static GOOD_OR_BAD PBM_PowerByte(const BYTE data, BYTE * resp, const UINT delay,
 	/* delay */
 	UT_delay(delay);
 
-	/* lock port mutex again, caller expects locked port */
-	// now need to relock for further work in transaction
-	CHANNELUNLOCKIN(in); // have to release channel, too
-	BUSLOCKIN(in);
+	/* lock the port again, the channel stayed locked: no other request
+	   can come between the power byte and the rest of the transaction */
+	PORTLOCKIN(in);
 
 	return gbGOOD ;
 }
@@ -949,9 +948,8 @@ static GOOD_OR_BAD PBM_PowerBit(const BYTE data, BYTE * resp, const UINT delay, 
 	// delay
 	UT_delay(delay);
 
-	/* lock port mutex again, caller expects locked port */
-	CHANNELUNLOCKIN(in); // have to release channel, too
-	BUSLOCKIN(in);
+	/* lock the port again, the channel stayed locked */
+	PORTLOCKIN(in);
 
 	// // take out of power bit mode
 	RETURN_BAD_IF_BAD(PBM_write(PBM_string("\r"), 1, in) ) ;
