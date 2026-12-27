@@ -81,6 +81,11 @@ int FromClient(struct handlerdata *hd)
 		hd->sm.type = msg_error;
 		return -EMSGSIZE;
 	}
+	/* size and offset come from the client: never negative */
+	if ((hd->sm.size < 0) || (hd->sm.offset < 0)) {
+		hd->sm.type = msg_error;
+		return -EMSGSIZE;
+	}
 
 	/* Can allocate space? */
 	if ((msg = owmalloc(trueload+2)) == NULL) {	/* create a buffer */

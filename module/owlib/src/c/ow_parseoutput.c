@@ -233,7 +233,7 @@ static SIZE_OR_ERROR OWQ_parse_output_offset_and_size(const char *string, size_t
 
 	/* offset is after the length of the string -- return 0 since
 	   some conditions a read after the end is done automatically */
-	if (offset > (off_t) length) {
+	if (offset < 0 || offset > (off_t) length) {
 		return 0;
 	}
 
