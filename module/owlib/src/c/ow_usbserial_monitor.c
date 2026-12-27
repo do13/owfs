@@ -207,33 +207,42 @@ static void USBSerial_monitor_close(struct connection_in *in)
 #define UEVENT_RETRY_MS      1000
 #define UEVENT_RETRIES       5
 
+/* Milliseconds of a clock that does not jump with the wall time */
+static long long monotonic_ms(void)
+{
+	struct timespec ts ;
+	clock_gettime( CLOCK_MONOTONIC, &ts ) ;
+	return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000 ;
+}
+
 static void * USBSerial_monitor_loop( void * v )
 {
 	struct connection_in * in = v ;
 	FILE_DESCRIPTOR_OR_ERROR file_descriptor = in->master.usbserial_monitor.shutdown_pipe[fd_pipe_read] ;
 	FILE_DESCRIPTOR_OR_ERROR uevent_fd = uevent_open() ;
-	int interval = in->master.usbserial_monitor.scan_interval ;
-	int event_pending = 0 ;
+	long long interval_ms = 1000LL * in->master.usbserial_monitor.scan_interval ;
+	long long next_scan ;
 	int retries = 0 ;
 
 	DETACH_THREAD;
 
 	// first scan right away (waits for the initial setup via MONITOR lock)
 	USBSerial_scan() ;
+	next_scan = monotonic_ms() + interval_ms ;
 
 	do {
 		fd_set readset;
-		struct timeval tv = { interval, 0, };
+		struct timeval tv ;
 		int maxfd = file_descriptor ;
 		int ready ;
+		long long wait_ms = next_scan - monotonic_ms() ;
 
-		if ( event_pending ) {
-			tv.tv_sec = 0 ;
-			tv.tv_usec = UEVENT_SETTLE_MS * 1000 ;
-		} else if ( retries > 0 ) {
-			tv.tv_sec = UEVENT_RETRY_MS / 1000 ;
-			tv.tv_usec = ( UEVENT_RETRY_MS % 1000 ) * 1000 ;
+		// fixed points in time: other uevents must not postpone the scan
+		if ( wait_ms < 0 ) {
+			wait_ms = 0 ;
 		}
+		tv.tv_sec = wait_ms / 1000 ;
+		tv.tv_usec = ( wait_ms % 1000 ) * 1000 ;
 
 		FD_ZERO(&readset);
 		if ( FILE_DESCRIPTOR_VALID( file_descriptor ) ) {
@@ -259,22 +268,26 @@ static void * USBSerial_monitor_loop( void * v )
 		if ( ready > 0 ) {
 			// uevent: collect the burst of events, scan when it settled
 			if ( uevent_tty_changed( uevent_fd ) ) {
-				event_pending = 1 ;
+				long long settled = monotonic_ms() + UEVENT_SETTLE_MS ;
+				if ( settled < next_scan ) {
+					next_scan = settled ;
+				}
+				retries = UEVENT_RETRIES ;
+				LEVEL_DEBUG("USB serial scan: tty added or removed") ;
 			}
 			continue ;
 		}
 
 		// timeout
-		if ( event_pending ) {
-			LEVEL_DEBUG("USB serial scan: tty added or removed") ;
-			event_pending = 0 ;
-			retries = UEVENT_RETRIES ;
-		} else if ( retries > 0 ) {
-			--retries ;
-		}
 		USBSerial_scan() ;
 		if ( failed_devices.count == 0 ) {
 			retries = 0 ; // nothing left to wait for
+		}
+		if ( retries > 0 ) {
+			--retries ;
+			next_scan = monotonic_ms() + UEVENT_RETRY_MS ;
+		} else {
+			next_scan = monotonic_ms() + interval_ms ;
 		}
 	} while (1) ;
 
@@ -320,6 +333,11 @@ static int uevent_tty_changed( FILE_DESCRIPTOR_OR_ERROR fd )
 		int is_tty = 0 ;
 		int add_remove = 0 ;
 
+		if ( len < 0 && errno == ENOBUFS ) {
+			// the socket buffer overflowed, events were lost: scan to be sure
+			changed = 1 ;
+			continue ;
+		}
 		if ( len <= 0 ) {
 			break ; // queue empty (EAGAIN) or error
 		}
@@ -341,12 +359,19 @@ static int uevent_tty_changed( FILE_DESCRIPTOR_OR_ERROR fd )
 	return changed ;
 }
 
-/* One complete pass: add new devices, remove vanished ones */
+/* One complete pass: remove vanished devices, then add new ones.
+ * Removing first: a device replugged between two scans may get the same
+ * tty name, and the old port must not reopen it while the new one is
+ * detected */
 static void USBSerial_scan(void)
 {
 	DIR * dir ;
 	struct dirent * de ;
 	struct usbserial_keylist present = { NULL, 0, 0, } ;
+	struct usbserial_found * found = NULL ;
+	int found_count = 0 ;
+	int found_allocated = 0 ;
+	int i ;
 
 	dir = opendir( tty_class_dir ) ;
 	if ( dir == NULL ) {
@@ -357,28 +382,38 @@ static void USBSerial_scan(void)
 	MONITOR_RLOCK ;
 
 	while ( (de = readdir(dir)) != NULL ) {
-		struct usbserial_found found ;
-
 		if ( strncmp( de->d_name, "ttyUSB", 6 ) != 0 && strncmp( de->d_name, "ttyACM", 6 ) != 0 ) {
 			continue ;
 		}
-		if ( BAD( USBSerial_examine( de->d_name, &found ) ) ) {
+		if ( found_count >= found_allocated ) {
+			int n = found_allocated ? 2 * found_allocated : 4 ;
+			struct usbserial_found * f = owrealloc( found, n * sizeof(struct usbserial_found) ) ;
+			if ( f == NULL ) {
+				break ;
+			}
+			found = f ;
+			found_allocated = n ;
+		}
+		if ( BAD( USBSerial_examine( de->d_name, &found[found_count] ) ) ) {
 			continue ;
 		}
-		keylist_add( &present, found.key ) ;
-
-		if ( GOOD( USBSerial_known( &found ) ) ) {
-			continue ;
-		}
-		USBSerial_add( &found ) ;
+		keylist_add( &present, found[found_count].key ) ;
+		++found_count ;
 	}
 	closedir(dir) ;
 
 	USBSerial_remove_missing( &present ) ;
 	keylist_keep( &failed_devices, &present ) ; // forget failures of unplugged devices
 
+	for ( i = 0 ; i < found_count ; ++i ) {
+		if ( BAD( USBSerial_known( &found[i] ) ) ) {
+			USBSerial_add( &found[i] ) ;
+		}
+	}
+
 	MONITOR_RUNLOCK ;
 
+	SAFEFREE( found ) ;
 	keylist_free( &present ) ;
 }
 
