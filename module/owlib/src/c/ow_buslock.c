@@ -32,16 +32,19 @@ void BUS_unlock(const struct parsedname *pn)
 	}
 }
 
+/* Order: channel, then port. A thread waiting for a busy channel then does not
+ * hold the port, and a thread that keeps its channel may release and lock the
+ * port again (e.g. to poll a conversion while other channels work) */
 void BUS_lock_in(struct connection_in *in)
 {
-	PORTLOCKIN(in) ;
 	CHANNELLOCKIN(in) ;
+	PORTLOCKIN(in) ;
 }
 
 void BUS_unlock_in(struct connection_in *in)
 {
-	CHANNELUNLOCKIN(in) ;
 	PORTUNLOCKIN(in) ;
+	CHANNELUNLOCKIN(in) ;
 }
 
 /* Lock just the bus master channel (and keep time statistics) */

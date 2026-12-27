@@ -326,6 +326,7 @@ static GOOD_OR_BAD OW_temperature_ready( enum temperature_problem_flag accept_85
 static GOOD_OR_BAD OW_read_piostate(UINT * piostate, const struct parsedname *pn) ;
 static _FLOAT OW_masked_temperature( BYTE * data, struct tempresolution * Resolution ) ;
 static GOOD_OR_BAD OW_poll_convert(const struct parsedname *pn) ;
+static GOOD_OR_BAD OW_poll_convert_port_unlocked(UINT delay, const struct parsedname *pn) ;
 
 static GOOD_OR_BAD OW_r_mem(BYTE * data, size_t size, off_t offset, struct parsedname *pn) ;
 static GOOD_OR_BAD OW_w_mem( BYTE * data, size_t size, off_t offset, struct parsedname * pn ) ;
@@ -855,10 +856,9 @@ static GOOD_OR_BAD OW_temperature_ready( enum temperature_problem_flag accept_85
 	} else if ( must_convert || !simul_good ) {
 		// No Simultaneous active, so need to "convert"
 		if ( pn->selected_connection->iroutines.flags & ADAP_FLAG_unlock_during_delay ) {
-			// better to put in delay on this channel and allow other channels to work
-			LEVEL_DEBUG("Powered temperature conversion just one channel -- %d msec", delay);
-			// If not powered, no Simultaneous for this chip
-			RETURN_BAD_IF_BAD(BUS_transaction(tunpowered, pn)) ;
+			// poll on this channel, the other channels work between the polls
+			LEVEL_DEBUG("Powered temperature conversion just one channel -- poll for completion");
+			RETURN_BAD_IF_BAD( OW_poll_convert_port_unlocked( delay, pn ) ) ;
 		} else {
 			// powered, so poll bus for faster conversion
 			GOOD_OR_BAD ret;
@@ -1227,6 +1227,65 @@ static GOOD_OR_BAD OW_poll_convert(const struct parsedname *pn)
 	}
 	LEVEL_DEBUG("Temperature measurement failed");
 	return gbBAD;
+}
+
+/* Powered conversion on a bus master with several channels on one port
+ * (ADAP_FLAG_unlock_during_delay): the channel stays locked, because a reset
+ * on it would end the status read slots, but the port is released between the
+ * polls, so the other channels can work meanwhile. Needs the lock order
+ * channel, then port (BUS_lock_in). */
+#define POLL_FIRST_PERCENT   45   // of the nominal delay: no sensor is faster
+#define POLL_INTERVAL_MS     20
+
+static GOOD_OR_BAD OW_poll_convert_port_unlocked(UINT delay, const struct parsedname *pn)
+{
+	struct connection_in * in = pn->selected_connection ;
+	BYTE convert[] = { _1W_CONVERT_T, };
+	BYTE p[1] ;
+	struct transaction_log tconvert[] = {
+		TRXN_START,
+		TRXN_WRITE1(convert),
+		TRXN_END,
+	};
+	struct transaction_log tpoll[] = {
+		TRXN_READ1(p),
+		TRXN_END,
+	};
+	UINT waited = delay * POLL_FIRST_PERCENT / 100 ;
+	UINT limit = delay * 3 / 2 ; // failsafe, as longdelay
+	GOOD_OR_BAD ret ;
+
+	BUSLOCK(pn);
+	if ( BAD( BUS_transaction_nolock(tconvert, pn) ) ) {
+		BUSUNLOCK(pn);
+		return gbBAD ;
+	}
+	PORTUNLOCKIN(in);
+	UT_delay(waited);
+
+	while (1) {
+		PORTLOCKIN(in);
+		if ( BAD( BUS_transaction_nolock(tpoll, pn) ) ) {
+			LEVEL_DEBUG("BUS_transaction failed");
+			ret = gbBAD ;
+			break ;
+		}
+		if ( p[0] != 0 ) {
+			LEVEL_DEBUG("Conversion done after about %u msec", waited);
+			ret = gbGOOD ;
+			break ;
+		}
+		if ( waited >= limit ) {
+			LEVEL_DEBUG("Temperature measurement failed");
+			ret = gbBAD ;
+			break ;
+		}
+		PORTUNLOCKIN(in);
+		UT_delay(POLL_INTERVAL_MS);
+		waited += POLL_INTERVAL_MS ;
+	}
+	BUSUNLOCK(pn); // port and channel are locked here
+	return ret ;
 }
 
 /* read PIO pins for the DS28EA00 */
