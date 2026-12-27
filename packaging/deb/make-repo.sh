@@ -74,10 +74,18 @@ cat > "$SITE/index.html" <<HTML
 </head>
 <body>
 <h1>owfs APT repository</h1>
-<p>Packages of <a href="https://github.com/do13/owfs">owfs</a> with the USB serial bus master
-hotplug monitor (<code>--usbserial=scan</code>) and the extended PBM protocol
-(firmware 0.154 and newer). Built from the distributions' own owfs packages plus the
-patches of this fork, for amd64 and arm64.</p>
+<p>Packages of <a href="https://github.com/do13/owfs">owfs</a> with the changes of this fork,
+built from the distributions' own owfs packages, for amd64 and arm64:</p>
+<ul>
+<li><b>USB serial hotplug</b> (<code>--usbserial=scan</code>, Linux): known bus masters
+(PBM01-USB) are added when plugged in and removed when unplugged, right away on
+kernel uevents and by a periodic scan, also in containers.</li>
+<li><b>Extended PBM protocol</b> for firmware 0.154 and newer: short accesses 3 to 5
+times faster.</li>
+<li><b>PBM low latency</b>: 1 ms USB latency instead of 16 ms, short accesses 1.5 to
+8 times faster (<code>--pbm_stdlatency</code> keeps the default).</li>
+</ul>
+<p>Details, options and measurements: <a href="https://github.com/do13/owfs#about-this-fork">README</a>.</p>
 
 <h2>Setup</h2>
 <p>Suites: <code>$SUITES</code>. Use the codename of your distribution
@@ -95,6 +103,12 @@ sudo apt update
 sudo apt install owserver</pre>
 <p>The packages carry a higher version than the distribution's own owfs packages
 (<code>+usbserial</code> suffix), so <code>apt upgrade</code> keeps them.</p>
+
+<h2>Configuration</h2>
+<p>In <code>/etc/owfs.conf</code>, instead of the <code>FAKE</code> line:</p>
+<pre>server: usbserial = scan
+server: port = localhost:4304</pre>
+<p>Then <code>sudo systemctl restart owserver</code> and <code>owdir -s 4304 /</code>.</p>
 
 <h2>Signing key</h2>
 <p><code>do13 owfs APT repository</code>, ed25519, fingerprint<br>

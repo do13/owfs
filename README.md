@@ -10,6 +10,14 @@ This is [do13/owfs](https://github.com/do13/owfs), a fork of
   masters are detected when they are plugged in and removed with all their
   channels when they are unplugged. No device name in the configuration,
   no restart after a replug. Currently known: PBM01-USB (Elaborated Networks).
+  The kernel's uevents trigger a scan right away (an unplugged bus master is
+  gone within about 0.3 s); a periodic scan covers systems without uevents,
+  such as containers. The device node is found by its device number, so it
+  may have another name (e.g. `/dev/ttyPBM0` in a container).
+- **PBM low latency**: the FTDI chip of the PBM holds back short answers for
+  16 ms by default. The driver sets 1 ms, which makes short accesses about
+  1.5 to 2 times faster with firmware 0.154 and 4 to 8 times faster with
+  older firmware.
 - **Extended PBM protocol** for PBM firmware 0.154 and newer: reset, match
   ROM and data in one command, the whole directory in one request. Short
   accesses get 3 to 5 times faster. Older firmware keeps the old protocol.
@@ -44,14 +52,20 @@ Signing key fingerprint: `F49C 8232 30F2 32C4 E5A2 163F 3772 D144 4355 AFC3`
 More at <https://do13.github.io/owfs/>. The packages are also attached to the
 [releases](https://github.com/do13/owfs/releases).
 
-## Scan options
+## Options
 
 | Option | Meaning |
 |---|---|
-| `--usbserial=scan` | look for known USB serial bus masters every 5 seconds |
-| `--usbserial=scan:<seconds>` | the same with another interval |
+| `--usbserial=scan` | detect known USB serial bus masters: right away on uevents, and every 5 seconds |
+| `--usbserial=scan:<seconds>` | the same with another interval for the periodic scan |
 | `--pbm=scan`, `--pbm=scan:<seconds>` | the same as `--usbserial=scan` |
 | `--pbm=/dev/ttyUSB0` | as before: one PBM at a fixed device, no hotplug |
+| `--pbm_lowlatency` | USB latency of the PBM 1 ms (default) |
+| `--pbm_stdlatency` | keep the FTDI default of 16 ms |
+
+Low latency costs about 1000 instead of about 60 USB interrupts per second
+while owserver runs; on a Raspberry Pi 3 that is less than 0.2 % CPU. Use
+`--pbm_stdlatency` on very weak or battery powered systems.
 
 On the command line:
 
@@ -78,6 +92,15 @@ With `--error_level=3` each event is logged, for example:
 CONNECT: USB serial scan: PBM at /dev/ttyUSB0 added
 CONNECT: USB serial scan: device ... disappeared, removing its bus master
 ```
+
+### Containers
+
+In an unprivileged container (e.g. LXC on Proxmox) the scan works with the
+device passed in under any name, but there are no uevents: changes are seen
+by the periodic scan. If the container gets a single device node from the
+host, that node is stale after the PBM was unplugged and plugged in again
+(`Permission denied`); restart the container, or let a udev rule on the host
+pass the new node in.
 
 ---
 
