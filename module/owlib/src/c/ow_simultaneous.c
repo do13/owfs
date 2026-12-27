@@ -109,12 +109,15 @@ static ZERO_OR_ERROR FS_w_convert_temp(struct one_wire_query *owq)
 	struct parsedname * pn_directory = &s_pn_directory ;
 	struct connection_in * in = pn->selected_connection ;
 
+	// BUS_select only resets for a whole bus: every command needs its skip ROM
 	const BYTE cmd_temp[] = { _1W_SKIP_ROM, _1W_CONVERT_T };
-	const BYTE cmd_powermode[] = { _1W_READ_POWERMODE, };
+	const BYTE cmd_powermode[] = { _1W_SKIP_ROM, _1W_READ_POWERMODE, };
+	const BYTE cmd_skip[] = { _1W_SKIP_ROM, };
+	BYTE convert[] = { _1W_CONVERT_T, } ; // overwritten by the answer
 	BYTE pow[1] ;
 	struct transaction_log tpower[] = {
 		TRXN_START,
-		TRXN_WRITE1(cmd_powermode),
+		TRXN_WRITE2(cmd_powermode),
 		TRXN_READ1(pow),
 		TRXN_END,
 	};
@@ -123,10 +126,11 @@ static ZERO_OR_ERROR FS_w_convert_temp(struct one_wire_query *owq)
 		TRXN_WRITE2(cmd_temp),
 		TRXN_END,
 	};
+	// parasite powered sensors need the strong pullup during the conversion
 	struct transaction_log t_unpowered_convert[] = {
 		TRXN_START,
-		TRXN_WRITE2(cmd_temp),
-		TRXN_DELAY(1000),
+		TRXN_WRITE1(cmd_skip),
+		TRXN_POWER(convert, 1000),
 		TRXN_END,
 	};
 
