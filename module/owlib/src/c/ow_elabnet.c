@@ -65,6 +65,8 @@ static GOOD_OR_BAD PBM_readback_data( BYTE * resp, const size_t size, struct con
 
 static void PBM_flush( struct connection_in * in ) ;
 static void PBM_slurp(struct connection_in *in);
+static void PBM_channel_unknown(struct connection_in * in) ;
+static GOOD_OR_BAD PBM_write_channel(const BYTE * buf, size_t size, struct connection_in *in) ;
 
 // improved communication with firmware >= 0.154
 static RESET_TYPE PBM_reset_ext(const struct parsedname *pn);
@@ -106,6 +108,7 @@ GOOD_OR_BAD PBM_detect(struct port_in *pin)
 
 	/* By definition, this is the head adapter on this port */
 	in->master.pbm.head = in ;
+	PBM_channel_unknown(in) ;
 
 	if (pin->init_data == NULL) {
 		// requires input string
@@ -341,6 +344,7 @@ static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
 
 	RETURN_BAD_IF_BAD( COM_open(in->master.pbm.head ) ) ;
 	PBM_low_latency(in->master.pbm.head) ;
+	PBM_channel_unknown(in) ;
 	if ( BAD( PBM_version_wake(in, NULL) )) {
 		COM_close(in->master.pbm.head) ;
 		LEVEL_DEFAULT("PBM: detection error");
@@ -371,6 +375,7 @@ static void PBM_set_baud(struct connection_in * in)
 	switch ( pin->baud ) {
 		case B9600:
 			// the BREAK restarts the PBM: it comes back at 9600 baud
+			PBM_channel_unknown(in) ;
 			COM_break(in) ;
 			COM_change(in) ;
 			PBM_wait_bootloader(in) ;
@@ -430,11 +435,36 @@ static GOOD_OR_BAD PBM_SelectChannel(struct connection_in * in)
 	BYTE buf[2+in->CRLF_size] ;
 	char resp[1+in->CRLF_size];
 
+	if ( in->master.pbm.head->master.pbm.selected_channel == in->channel ) {
+		return gbGOOD ; // already selected, the firmware keeps it
+	}
+
 	buf[0] = 'c';			//select port
 	buf[1] = '1' + in->channel;
 	LEVEL_DEBUG("PBM channel: %d",in->channel);
-	RETURN_BAD_IF_BAD(PBM_write(buf, 2, in) );
-	RETURN_BAD_IF_BAD(PBM_read(PBM_string(resp), 1, in));
+	if ( BAD( PBM_write(buf, 2, in) ) || BAD( PBM_read(PBM_string(resp), 1, in) ) ) {
+		PBM_channel_unknown(in) ;
+		return gbBAD ;
+	}
+	in->master.pbm.head->master.pbm.selected_channel = in->channel ;
+	return gbGOOD ;
+}
+
+/* The firmware changes its channel only with 'c' and with the channel of an
+ * extended command (and at a restart). After an error the state is unknown */
+static void PBM_channel_unknown(struct connection_in * in)
+{
+	in->master.pbm.head->master.pbm.selected_channel = -1 ;
+}
+
+/* Write an extended command, which carries the channel and selects it */
+static GOOD_OR_BAD PBM_write_channel(const BYTE * buf, size_t size, struct connection_in *in)
+{
+	if ( BAD( PBM_write(buf, size, in) ) ) {
+		PBM_channel_unknown(in) ;
+		return gbBAD ;
+	}
+	in->master.pbm.head->master.pbm.selected_channel = in->channel ;
 	return gbGOOD ;
 }
 
@@ -508,7 +538,7 @@ static RESET_TYPE PBM_reset_ext(const struct parsedname *pn)
 	buf[2] = '1' + in->channel;	//put in channel
 	buf[3] = '\r';			//end
 
-	if ( BAD( PBM_write(buf, 4, in) ) || BAD( PBM_read(resp, 1, in) ) ) {
+	if ( BAD( PBM_write_channel(buf, 4, in) ) || BAD( PBM_read(resp, 1, in) ) ) {
 		LEVEL_DEBUG("Error resetting PBM device");
 		PBM_slurp(in);
 		return BUS_RESET_ERROR;
@@ -556,6 +586,7 @@ static enum search_status PBM_next_both(struct device_search *ds, const struct p
 
 static void PBM_slurp(struct connection_in *in)
 {
+	PBM_channel_unknown(in) ; // called after errors: state of the firmware unknown
 	COM_slurp(in->master.pbm.head);
 }
 
@@ -766,7 +797,7 @@ static GOOD_OR_BAD PBM_directory_ext(struct device_search *ds, struct connection
 	buf[2] = '1' + in->channel;
 
 	// send the first search
-	RETURN_BAD_IF_BAD(PBM_write(buf, 3, in)) ;
+	RETURN_BAD_IF_BAD(PBM_write_channel(buf, 3, in)) ;
 
 	//One needs to check the first character returned.
 	//If nothing is found, the master will timeout rather then have a quick
@@ -1025,7 +1056,7 @@ static GOOD_OR_BAD PBM_sendback_data_ext(const BYTE * data, BYTE * resp, const s
 		buf[3+this_length2] = '\r';	// take out of byte mode
 
 		// send to PBM
-		RETURN_BAD_IF_BAD(PBM_write(buf, 1+this_length2+3, in) ) ;
+		RETURN_BAD_IF_BAD(PBM_write_channel(buf, 1+this_length2+3, in) ) ;
 
 		// read back
 		RETURN_BAD_IF_BAD( PBM_readback_data(buf, this_length2, in) ) ;
@@ -1066,7 +1097,7 @@ static GOOD_OR_BAD PBM_select_and_sendback(const BYTE * data, BYTE * resp, const
 	bytes2string((char *) &buf[offset], data, this_length); // load in data as ascii data
 	buf[offset+this_length2] = '\r';	// take out of select mode
 
-	RETURN_BAD_IF_BAD(PBM_write(buf, offset+this_length2+1, in) ) ;
+	RETURN_BAD_IF_BAD(PBM_write_channel(buf, offset+this_length2+1, in) ) ;
 
 	// read back: status character, then the data
 	RETURN_BAD_IF_BAD( PBM_readback_data(buf, 1+this_length2, in) ) ;
@@ -1092,7 +1123,7 @@ static GOOD_OR_BAD PBM_select(const struct parsedname *pn)
 	buf[2] = '1' + in->channel;
 	bytes2string((char *) &buf[3],  pn->sn, SERIAL_NUMBER_SIZE); // load in data as ascii data
 	buf[3+2*SERIAL_NUMBER_SIZE] = '\r';
-	RETURN_BAD_IF_BAD(PBM_write(buf, 3+2*SERIAL_NUMBER_SIZE+1, in) ) ;
+	RETURN_BAD_IF_BAD(PBM_write_channel(buf, 3+2*SERIAL_NUMBER_SIZE+1, in) ) ;
 
 	// read back the status character
 	RETURN_BAD_IF_BAD( PBM_readback_data(buf, 1, in) ) ;

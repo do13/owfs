@@ -140,6 +140,7 @@ struct master_pbm {
 	unsigned int serial_number;
 	struct connection_in *head;
 	GOOD_OR_BAD (*directory) (struct device_search *, struct connection_in *);
+	int selected_channel ; // channel the firmware has selected (in head), -1 = unknown
 };
 
 // W1 (kernel) "device" 
