@@ -22,8 +22,19 @@ This is [do13/owfs](https://github.com/do13/owfs), a fork of
   ROM and data in one command, the whole directory in one request. Short
   accesses get 3 to 5 times faster. Older firmware keeps the old protocol.
   Detection also handles the PBM bootloader after a restart.
+- **Faster DS18B20 on the PBM**: powered sensors are polled until the
+  conversion is done instead of waiting the worst case (12 bit: about 700
+  instead of 1065 ms), and the other channels stay usable meanwhile. The
+  channel is only selected when it changes.
+- **Simultaneous conversion** (`simultaneous/temperature`) recognizes
+  parasite powered sensors and powers them with the strong pullup; before,
+  they could report 85 °C afterwards. This affects all bus masters.
 - **Fixes**: use-after-free when a bus master is removed at runtime, port
-  leaks in the PBM driver.
+  leaks in the PBM driver, a request on the same channel could come between
+  a strong pullup and the rest of a transaction, more robust hotplug scan.
+
+owserver has no authentication: run it on `localhost` or in a trusted
+network only (`server: port = localhost:4304`).
 
 ## Packages
 

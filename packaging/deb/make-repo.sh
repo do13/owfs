@@ -84,6 +84,8 @@ kernel uevents and by a periodic scan, also in containers.</li>
 times faster.</li>
 <li><b>PBM low latency</b>: 1 ms USB latency instead of 16 ms, short accesses 1.5 to
 8 times faster (<code>--pbm_stdlatency</code> keeps the default).</li>
+<li><b>DS18B20</b>: powered sensors on the PBM are polled (12 bit about 700 instead of
+1065 ms); simultaneous conversion powers parasite sensors correctly (no 85 &deg;C).</li>
 </ul>
 <p>Details, options and measurements: <a href="https://github.com/do13/owfs#about-this-fork">README</a>.</p>
 
