@@ -152,6 +152,7 @@ struct port_in * AllocPort( const struct port_in * old_pin )
 		new_pin->file_descriptor = FILE_DESCRIPTOR_BAD ;
 		new_pin->type = ct_unknown ;
 		new_pin->state = cs_virgin ;
+		new_pin->open_failures = 0 ;
 
 		if ( new_pin->first == NO_CONNECTION ) {
 			LEVEL_DEBUG("Port creation incomplete");
