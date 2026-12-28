@@ -93,6 +93,8 @@ static void * RemoteAlias_callback_conn(void * v)
 	struct remotealias_struct ras_next ;
 	pthread_t thread;
 	int threadbad = 0;
+
+	CONNIN_inherit() ; // part of the caller's request, which holds the connection lock
 	
 	// set up for next server connection
 	ras_next.cin = NextServer(ras->cin->next) ;
@@ -128,6 +130,8 @@ static void * RemoteAlias_callback_port(void * v)
 	struct remotealias_struct ras_next ;
 	pthread_t thread;
 	int threadbad = 0;
+
+	CONNIN_inherit() ; // part of the caller's request, which holds the connection lock
 	
 	// set up for next server connection
 	ras_next.pin = ras->pin->next ;

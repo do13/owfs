@@ -89,9 +89,10 @@ static void Dispatch_Packet( struct netlink_parse * nlp)
 	} else {
 		// non-root w1 message -- individual bus master messages
 		LEVEL_DEBUG("Netlink message directed to W1 bus master %d",bus);
-		CONNIN_RLOCK ;
+		// not gated: requests on w1 buses wait for these answers
+		CONNIN_RLOCK_UNGATED ;
 		Dispatch_Packet_nonroot( nlp ) ;
-		CONNIN_RUNLOCK ;
+		CONNIN_RUNLOCK_UNGATED ;
 	}
 }
 
