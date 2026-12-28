@@ -313,6 +313,8 @@ static GOOD_OR_BAD OW_w_templimit(const _FLOAT T, const int Tindex, const struct
 static GOOD_OR_BAD OW_r_tempres(UINT * resolution, const struct parsedname *pn);
 static GOOD_OR_BAD OW_w_tempres(UINT resolution, const struct parsedname *pn);
 static GOOD_OR_BAD OW_r_scratchpad(BYTE * data, const struct parsedname *pn);
+static GOOD_OR_BAD OW_r_eeprom(BYTE * data, const struct parsedname *pn);
+static void OW_forget_resolution(const struct parsedname *pn);
 static GOOD_OR_BAD OW_w_scratchpad(const BYTE * data, const struct parsedname *pn);
 static GOOD_OR_BAD OW_w_store_scratchpad(const BYTE * data, const struct parsedname *pn);
 static GOOD_OR_BAD OW_r_trim(BYTE * trim, const struct parsedname *pn);
@@ -952,7 +954,13 @@ static GOOD_OR_BAD OW_22temp(_FLOAT * temp, enum temperature_problem_flag accept
 
 	RETURN_BAD_IF_BAD( OW_temperature_ready( accept_85C, simul_good, Resolution, pn ) ) ;
 
-	return OW_22latesttemp(temp, accept_85C, pn);
+	if ( BAD( OW_22latesttemp(temp, accept_85C, pn) ) ) {
+		// 85C is the power-on value: after a reset the chip has the resolution
+		// from its EEPROM again, so check it before the next try
+		OW_forget_resolution(pn) ;
+		return gbBAD ;
+	}
+	return gbGOOD ;
 }
 
 /* MAX31850 Thermocouple */
@@ -981,17 +989,8 @@ static GOOD_OR_BAD OW_thermocouple(_FLOAT * temp, enum temperature_problem_flag 
 static GOOD_OR_BAD OW_r_templimit(_FLOAT * T, const int Tindex, const struct parsedname *pn)
 {
 	BYTE data[SCRATCHPAD_LENGTH];
-	BYTE recall[] = { _1W_RECALL_EEPROM, };
-	struct transaction_log trecall[] = {
-		TRXN_START,
-		TRXN_WRITE1(recall),
-		TRXN_DELAY(10),
-		TRXN_END,
-	};
 
-	RETURN_BAD_IF_BAD(BUS_transaction(trecall, pn)) ;
-
-	RETURN_BAD_IF_BAD(OW_r_scratchpad(data, pn)) ;
+	RETURN_BAD_IF_BAD(OW_r_eeprom(data, pn)) ;
 	T[0] = (_FLOAT) ((int8_t) data[2 + Tindex]);
 	return gbGOOD;
 }
@@ -1012,17 +1011,8 @@ static GOOD_OR_BAD OW_w_templimit(const _FLOAT T, const int Tindex, const struct
 static GOOD_OR_BAD OW_r_tempres(UINT * resolution, const struct parsedname *pn)
 {
 	BYTE data[SCRATCHPAD_LENGTH];
-	BYTE recall[] = { _1W_RECALL_EEPROM, };
-	struct transaction_log trecall[] = {
-		TRXN_START,
-		TRXN_WRITE1(recall),
-		TRXN_DELAY(10),
-		TRXN_END,
-	};
 
-	RETURN_BAD_IF_BAD(BUS_transaction(trecall, pn)) ;
-
-	RETURN_BAD_IF_BAD(OW_r_scratchpad(data, pn)) ;
+	RETURN_BAD_IF_BAD(OW_r_eeprom(data, pn)) ;
 
 	switch (data[4] & 0x60) {
 		case 0x00:
@@ -1068,9 +1058,72 @@ static GOOD_OR_BAD OW_w_tempres(UINT resolution, const struct parsedname *pn)
 			return gbBAD;
 	}
 
+	// the scratchpad now holds the new resolution, not the one in the cache
+	OW_forget_resolution(pn) ;
 	return OW_w_store_scratchpad(&data[2], pn);
 }
 
+
+/* The resolution in the scratchpad no longer matches the cached one */
+static void OW_forget_resolution(const struct parsedname *pn)
+{
+	int no_resolution = 0 ;
+	Cache_Add_SlaveSpecific(&no_resolution, sizeof(no_resolution), SlaveSpecificTag(RES), pn);
+}
+
+/* Read the EEPROM values (TH, TL, configuration) into data (9 bytes).
+ * Recall EEPROM overwrites the scratchpad, also the resolution a
+ * conversion of another request relies on. So recall and read with the
+ * bus locked, then put the previous scratchpad values back. */
+static GOOD_OR_BAD OW_r_eeprom(BYTE * data, const struct parsedname *pn)
+{
+	BYTE before[SCRATCHPAD_LENGTH];
+	BYTE be[] = { _1W_READ_SCRATCHPAD, };
+	BYTE recall[] = { _1W_RECALL_EEPROM, };
+	BYTE restore[4] = { _1W_WRITE_SCRATCHPAD, };
+	/* different processing for DS18S20 and others */
+	int scratch_length = (pn->sn[0] == 0x10) ? 2 : 3 ;
+	GOOD_OR_BAD ret ;
+
+	struct transaction_log tbefore[] = {
+		TRXN_START,
+		TRXN_WRITE1(be),
+		TRXN_READ(before, SCRATCHPAD_LENGTH),
+		TRXN_CRC8(before, SCRATCHPAD_LENGTH),
+		TRXN_END,
+	};
+	struct transaction_log trecall[] = {
+		TRXN_START,
+		TRXN_WRITE1(recall),
+		TRXN_DELAY(10),
+		TRXN_START,
+		TRXN_WRITE1(be),
+		TRXN_READ(data, SCRATCHPAD_LENGTH),
+		TRXN_CRC8(data, SCRATCHPAD_LENGTH),
+		TRXN_END,
+	};
+	struct transaction_log trestore[] = {
+		TRXN_START,
+		TRXN_WRITE(restore, scratch_length+1),
+		TRXN_END,
+	};
+
+	BUSLOCK(pn);
+	ret = BUS_transaction_nolock(tbefore, pn) ;
+	if ( GOOD(ret) ) {
+		ret = BUS_transaction_nolock(trecall, pn) ;
+		if ( GOOD(ret) && memcmp(&before[2], &data[2], scratch_length) != 0 ) {
+			memcpy(&restore[1], &before[2], scratch_length) ;
+			ret = BUS_transaction_nolock(trestore, pn) ;
+		}
+		if ( BAD(ret) ) {
+			// scratchpad state unknown
+			OW_forget_resolution(pn) ;
+		}
+	}
+	BUSUNLOCK(pn);
+	return ret ;
+}
 
 /* read 9 bytes, includes CRC8 which is checked */
 static GOOD_OR_BAD OW_r_scratchpad(BYTE * data, const struct parsedname *pn)
