@@ -61,14 +61,20 @@ git -C "$SRC" format-patch -q --no-signature -o "$PATCHDIR" "$BASE..HEAD" -- $PA
 [ -n "$(ls "$PATCHDIR")" ] || { echo "no patches between $BASE and HEAD"; exit 1; }
 mkdir -p debian/patches
 touch debian/patches/series
+export QUILT_PATCHES=debian/patches
+# the distribution's patches first (apt-get source usually applied them already)
+quilt push -a -q > /dev/null 2>&1 || true
+# then ours, one by one: a fix the distribution already took over is skipped
 for p in "$PATCHDIR"/*.patch; do
     name="$LOCAL_TAG-$(basename "$p")"
+    if patch -p1 -R --dry-run -s -f < "$p" > /dev/null 2>&1; then
+        echo "### skipped, already in the distribution package: $(basename "$p")"
+        continue
+    fi
     cp "$p" "debian/patches/$name"
     echo "$name" >> debian/patches/series
+    quilt push -q > /dev/null || { echo "### patch does not apply: $(basename "$p")"; exit 1; }
 done
-
-export QUILT_PATCHES=debian/patches
-quilt push -a -q || { echo "### patches do not apply"; exit 1; }
 quilt pop -a -q
 
 # --- version and changelog
