@@ -107,14 +107,36 @@ static pthread_cond_t connin_gate_cond = PTHREAD_COND_INITIALIZER ;
 static int connin_writers_waiting = 0 ;
 static __thread int connin_depth = 0 ;	// read locks held by this thread
 
+/* The gate waits by a clock that does not jump with the wall time, where
+ * available: a time set back must not stretch the wait */
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+#define CONNIN_GATE_CLOCK CLOCK_MONOTONIC
+static pthread_once_t connin_gate_once = PTHREAD_ONCE_INIT ;
+static void connin_gate_init(void)
+{
+	pthread_condattr_t attr ;
+	if ( pthread_condattr_init( &attr ) == 0 ) {
+		if ( pthread_condattr_setclock( &attr, CONNIN_GATE_CLOCK ) == 0 ) {
+			pthread_cond_init( &connin_gate_cond, &attr ) ;
+		}
+		pthread_condattr_destroy( &attr ) ;
+	}
+}
+#else
+#define CONNIN_GATE_CLOCK CLOCK_REALTIME
+#endif
+
 void CONNIN_read_lock(void)
 {
 	if ( connin_depth <= 0 ) {
 		connin_depth = 0 ;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+		pthread_once( &connin_gate_once, connin_gate_init ) ;
+#endif
 		pthread_mutex_lock( &connin_gate_mutex ) ;
 		if ( connin_writers_waiting > 0 ) {
 			struct timespec until ;
-			clock_gettime( CLOCK_REALTIME, &until ) ;
+			clock_gettime( CONNIN_GATE_CLOCK, &until ) ;
 			until.tv_sec += CONNIN_GATE_MAX_MS / 1000 ;
 			until.tv_nsec += (CONNIN_GATE_MAX_MS % 1000) * 1000000L ;
 			if ( until.tv_nsec >= 1000000000L ) {
@@ -143,6 +165,9 @@ void CONNIN_read_unlock(void)
 
 void CONNIN_write_lock(void)
 {
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+	pthread_once( &connin_gate_once, connin_gate_init ) ;
+#endif
 	pthread_mutex_lock( &connin_gate_mutex ) ;
 	++connin_writers_waiting ;
 	pthread_mutex_unlock( &connin_gate_mutex ) ;
