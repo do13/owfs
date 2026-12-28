@@ -22,7 +22,8 @@ static void USB_monitor_close(struct connection_in *in);
 static GOOD_OR_BAD usb_monitor_in_use(const struct connection_in * in_selected) ;
 static void USB_scan_for_adapters(void) ;
 static int usb_device_held(libusb_device * dev) ;
-static int usb_orphans(libusb_device ** device_list, int n_devices) ;
+static int usb_orphans(libusb_device ** device_list, int n_devices, int reconnect) ;
+static int usb_free_adapters(libusb_device ** device_list, int n_devices) ;
 static void * USB_monitor_loop( void * v );
 
 /* Device-specific functions */
@@ -183,8 +184,9 @@ static int usb_device_held(libusb_device * dev)
 
 /* Count the DS9490 connections that lost their adapter: closed, or open on a
  * USB device that is gone (unplugged, maybe back with a new address).
- * Mark them to reconnect at the next access, so they find their adapter again. */
-static int usb_orphans(libusb_device ** device_list, int n_devices)
+ * With reconnect, let each of them look for its adapter right away, as a
+ * request on its bus would: on a quiet bus no request may come for long. */
+static int usb_orphans(libusb_device ** device_list, int n_devices, int reconnect)
 {
 	struct port_in * pin ;
 	int orphans = 0 ;
@@ -207,22 +209,43 @@ static int usb_orphans(libusb_device ** device_list, int n_devices)
 				}
 			}
 		}
-		if ( ! present ) {
-			++orphans ;
-			if ( in->reconnect_state < reconnect_error ) {
-				in->reconnect_state = reconnect_error ;
-			}
+		if ( present ) {
+			continue ;
+		}
+		++orphans ;
+		if ( in->reconnect_state < reconnect_error ) {
+			in->reconnect_state = reconnect_error ;
+		}
+		if ( reconnect ) {
+			struct parsedname s_pn ;
+			memset( &s_pn, 0, sizeof(s_pn) ) ;
+			s_pn.selected_connection = in ;
+			TestConnection( &s_pn ) ; // locks the bus, reconnects and logs like a request
 		}
 	}
 	CONNIN_RUNLOCK ;
 	return orphans ;
 }
 
+/* Number of DS9490 adapters that none of our connections holds */
+static int usb_free_adapters(libusb_device ** device_list, int n_devices)
+{
+	int free_adapters = 0 ;
+	int i_device ;
+
+	for ( i_device = 0 ; i_device < n_devices ; ++i_device ) {
+		if ( GOOD( USB_match( device_list[i_device] ) ) && ! usb_device_held( device_list[i_device] ) ) {
+			++free_adapters ;
+		}
+	}
+	return free_adapters ;
+}
+
 /* Scans in a row that found a free adapter while a DS9490 connection lost its own */
 static unsigned int orphan_scans = 0 ;
-/* Leave a new adapter to a connection that lost its own for this many scans,
- * then add it as a new bus master (the lost one may never come back) */
-#define USB_ORPHAN_SCANS 6
+/* A free adapter that a connection which lost its own did not take in this
+ * many scans is another adapter: add it as a new bus master */
+#define USB_ORPHAN_SCANS 3
 
 /* Open a DS9490  -- low level code (to allow for repeats)  */
 static void USB_scan_for_adapters(void)
@@ -243,33 +266,31 @@ static void USB_scan_for_adapters(void)
 	LEVEL_DEBUG("USB SCAN! %d total entries",n_devices);
 	MONITOR_RLOCK ;
 
-	// A connection that lost its adapter reconnects to it at its next access
-	// and keeps its bus number. A new bus master for the same adapter would
-	// leave the old one failing with "busy" for ever.
-	// So a free adapter first waits a few scans for such a connection.
-	{
-		int free_adapters = 0 ;
-		for ( i_device = 0 ; i_device < n_devices ; ++i_device ) {
-			if ( GOOD( USB_match( device_list[i_device] ) ) && ! usb_device_held( device_list[i_device] ) ) {
-				++free_adapters ;
-			}
-		}
-		if ( free_adapters == 0 ) {
-			orphan_scans = 0 ;
-			MONITOR_RUNLOCK ;
-			libusb_free_device_list(device_list, 1);
-			return ;
-		}
-		if ( usb_orphans( device_list, n_devices ) == 0 ) {
-			orphan_scans = 0 ;
-		} else if ( orphan_scans < USB_ORPHAN_SCANS ) {
-			++orphan_scans ;
-			LEVEL_DEBUG("USB scan: a DS9490 bus master waits for its adapter, add nothing new");
-			MONITOR_RUNLOCK ;
-			libusb_free_device_list(device_list, 1);
-			return ;
-		}
+	// A connection that lost its adapter gets it back and keeps its bus
+	// number. A new bus master for the same adapter would leave the old one
+	// failing with "busy" for ever. So first let such connections reconnect.
+	if ( usb_free_adapters( device_list, n_devices ) == 0 ) {
+		orphan_scans = 0 ;
+		MONITOR_RUNLOCK ;
+		libusb_free_device_list(device_list, 1);
+		return ;
 	}
+	if ( usb_orphans( device_list, n_devices, 1 ) == 0 ) {
+		orphan_scans = 0 ;
+	} else if ( usb_free_adapters( device_list, n_devices ) == 0 ) {
+		// a connection took its adapter back
+		orphan_scans = 0 ;
+		MONITOR_RUNLOCK ;
+		libusb_free_device_list(device_list, 1);
+		return ;
+	} else if ( orphan_scans < USB_ORPHAN_SCANS ) {
+		++orphan_scans ;
+		LEVEL_DEBUG("USB scan: a DS9490 bus master did not find its adapter yet, add nothing new");
+		MONITOR_RUNLOCK ;
+		libusb_free_device_list(device_list, 1);
+		return ;
+	}
+	// else: the free adapter is not the one a lost connection waits for
 
 	for ( i_device = 0 ; i_device < n_devices ; ++i_device ) {
 		libusb_device * current = device_list[i_device] ;
