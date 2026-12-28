@@ -465,7 +465,11 @@ static GOOD_OR_BAD DS9490_redetect_low(struct connection_in * in)
 		if ( GOOD( USB_match( current ) ) ) {
 			// try to open the DS9490
 			if ( BAD(DS9490_open_and_name( current, in )) ) {
-				LEVEL_CONNECT("Cannot open USB bus master, Find next...");
+				if ( in->pown->reconnect_failures > 0 ) {
+					LEVEL_DEBUG("Cannot open USB bus master, Find next...");
+				} else {
+					LEVEL_CONNECT("Cannot open USB bus master, Find next...");
+				}
 				continue;
 			}
 			if ( GOOD( DS9490_redetect_match( in ) ) ) {
@@ -827,12 +831,17 @@ static int FindDiscrepancy(BYTE * last_sn, BYTE * discrepancy_sn)
 // dev already set
 static GOOD_OR_BAD DS9490_open_and_name( libusb_device * dev, struct connection_in *in)
 {
+	BYTE tag[SERIAL_NUMBER_SIZE] ;
+
 	if (in->master.usb.lusb_handle != NULL) {
 		LEVEL_DEFAULT("DS9490 %s was NOT closed?", DEVICENAME(in));
 		return gbBAD ;
 	}
 
+	// keep the tag of a known adapter: a reconnect must find the same one
+	memcpy( tag, in->master.usb.ds1420_address, SERIAL_NUMBER_SIZE ) ;
 	DS9490_port_setup( dev, in->pown ) ;
+	memcpy( in->master.usb.ds1420_address, tag, SERIAL_NUMBER_SIZE ) ;
 
 	if ( BAD( DS9490_open( in ) ) ) {
 		STAT_ADD1_BUS(e_bus_open_errors, in);

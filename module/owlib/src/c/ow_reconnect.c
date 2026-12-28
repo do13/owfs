@@ -21,6 +21,7 @@
 GOOD_OR_BAD TestConnection(const struct parsedname *pn)
 {
 	GOOD_OR_BAD ret = 0;
+	int tried = 0 ;
 	struct connection_in *in ;
 
 	if ( pn == NO_PARSEDNAME ) {
@@ -43,6 +44,7 @@ GOOD_OR_BAD TestConnection(const struct parsedname *pn)
 	if (in->reconnect_state >= reconnect_error) {
 		// Add Statistics
 		STAT_ADD1_BUS(e_bus_reconnects, in);
+		tried = 1 ;
 
 		// Close the bus (should leave enough reconnection information available)
 		BUS_close(in);	// already locked
@@ -65,8 +67,20 @@ GOOD_OR_BAD TestConnection(const struct parsedname *pn)
 	}
 	BUSUNLOCK(pn);
 
+	if ( ! tried ) {
+		// another thread reconnected while we waited for the lock
+		return gbGOOD ;
+	}
+	// while the bus master is away every request tries again: report only the first failure
 	if ( BAD( ret ) ) {
-		LEVEL_DEFAULT("Failed to reconnect %s bus master!", in->adapter_name);
+		if ( in->pown->reconnect_failures++ == 0 ) {
+			LEVEL_DEFAULT("Failed to reconnect %s bus master!", in->adapter_name);
+		} else {
+			LEVEL_DEBUG("Failed to reconnect %s bus master (%u times)", in->adapter_name, in->pown->reconnect_failures);
+		}
+	} else if ( in->pown->reconnect_failures > 0 ) {
+		LEVEL_DEFAULT("%s bus master reconnected after %u failed attempts", in->adapter_name, in->pown->reconnect_failures);
+		in->pown->reconnect_failures = 0 ;
 	} else {
 		LEVEL_DEFAULT("%s bus master reconnected", in->adapter_name);
 	}
