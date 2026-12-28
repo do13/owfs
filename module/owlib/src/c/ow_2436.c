@@ -239,7 +239,7 @@ static GOOD_OR_BAD OW_temp(_FLOAT * T, const struct parsedname *pn)
 	struct transaction_log tdata[] = {
 		TRXN_START,
 		TRXN_WRITE2(b2),
-		TRXN_READ3(t),
+		TRXN_READ2(t),
 		TRXN_END,
 	};
 
@@ -336,10 +336,19 @@ static GOOD_OR_BAD OW_increment( const struct parsedname *pn)
 	return BUS_transaction( t, pn ) ;
 }
 
+/* the cycle counter is a register like temperature and voltage, not in a memory page */
 static GOOD_OR_BAD OW_cycles( UINT * C, const struct parsedname *pn)
 {
+	BYTE b2[] = { _1W_READ_REGISTERS, _ADDRESS_CYCLES, };
 	BYTE c[2] ;
-	RETURN_BAD_IF_BAD( OW_r_page( c, 2, _ADDRESS_CYCLES, pn ) ) ;
+	struct transaction_log tdata[] = {
+		TRXN_START,
+		TRXN_WRITE2(b2),
+		TRXN_READ2(c),
+		TRXN_END,
+	};
+
+	RETURN_BAD_IF_BAD( BUS_transaction(tdata, pn) ) ;
 	C[0] = UT_uint16(c) ;
-	return 0 ;
+	return gbGOOD ;
 }
