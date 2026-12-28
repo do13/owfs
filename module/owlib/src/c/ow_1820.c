@@ -1000,10 +1000,12 @@ static GOOD_OR_BAD OW_w_templimit(const _FLOAT T, const int Tindex, const struct
 {
 	BYTE data[SCRATCHPAD_LENGTH];
 
-	if (OW_r_scratchpad(data, pn)) {
-		return gbBAD;
-	}
+	// start from the EEPROM: the scratchpad holds the resolution of the last
+	// conversion, which must not be stored with the new limit
+	RETURN_BAD_IF_BAD(OW_r_eeprom(data, pn)) ;
 	data[2 + Tindex] = (int8_t) T;
+	// the scratchpad gets the stored resolution, not the one in the cache
+	OW_forget_resolution(pn) ;
 	return OW_w_store_scratchpad(&data[2], pn);
 }
 
