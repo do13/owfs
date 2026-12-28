@@ -34,8 +34,17 @@ GOOD_OR_BAD serial_open(struct connection_in *connection)
 	pin->file_descriptor = fd ;
 	if ( FILE_DESCRIPTOR_NOT_VALID( fd ) ) {
 		// state doesn't change
-		ERROR_DEFAULT("Cannot open port: %s Permissions problem?", SAFESTRING(DEVICENAME(connection)));
+		// every access tries again: report only the first failure in a row
+		if ( pin->open_failures++ == 0 ) {
+			ERROR_DEFAULT("Cannot open port: %s Permissions problem?", SAFESTRING(DEVICENAME(connection)));
+		} else {
+			ERROR_DEBUG("Cannot open port: %s (%u times)", SAFESTRING(DEVICENAME(connection)), pin->open_failures);
+		}
 		return gbBAD;
+	}
+	if ( pin->open_failures > 0 ) {
+		LEVEL_CONNECT("Port %s open again after %u failed attempts", SAFESTRING(DEVICENAME(connection)), pin->open_failures);
+		pin->open_failures = 0 ;
 	}
 
 	if ( pin->state == cs_virgin ) {
