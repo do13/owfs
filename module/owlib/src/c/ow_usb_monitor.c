@@ -21,6 +21,8 @@
 static void USB_monitor_close(struct connection_in *in);
 static GOOD_OR_BAD usb_monitor_in_use(const struct connection_in * in_selected) ;
 static void USB_scan_for_adapters(void) ;
+static int usb_device_held(libusb_device * dev) ;
+static int usb_orphans(libusb_device ** device_list, int n_devices) ;
 static void * USB_monitor_loop( void * v );
 
 /* Device-specific functions */
@@ -154,6 +156,74 @@ static void * USB_monitor_loop( void * v )
 	return VOID_RETURN ;
 }
 
+/* Is this USB device open by one of our DS9490 connections? */
+static int usb_device_held(libusb_device * dev)
+{
+	struct port_in * pin ;
+	int held = 0 ;
+	int bus_number = libusb_get_bus_number( dev ) ;
+	int address = libusb_get_device_address( dev ) ;
+
+	CONNIN_RLOCK ;
+	for ( pin = Inbound_Control.head_port ; pin != NULL ; pin = pin->next ) {
+		struct connection_in * in = pin->first ;
+		if ( pin->busmode != bus_usb || in == NO_CONNECTION ) {
+			continue ;
+		}
+		if ( in->master.usb.lusb_handle != NULL
+			&& in->master.usb.bus_number == bus_number
+			&& in->master.usb.address == address ) {
+			held = 1 ;
+			break ;
+		}
+	}
+	CONNIN_RUNLOCK ;
+	return held ;
+}
+
+/* Count the DS9490 connections that lost their adapter: closed, or open on a
+ * USB device that is gone (unplugged, maybe back with a new address).
+ * Mark them to reconnect at the next access, so they find their adapter again. */
+static int usb_orphans(libusb_device ** device_list, int n_devices)
+{
+	struct port_in * pin ;
+	int orphans = 0 ;
+
+	CONNIN_RLOCK ;
+	for ( pin = Inbound_Control.head_port ; pin != NULL ; pin = pin->next ) {
+		struct connection_in * in = pin->first ;
+		int present = 0 ;
+		int i_device ;
+
+		if ( pin->busmode != bus_usb || in == NO_CONNECTION ) {
+			continue ;
+		}
+		if ( in->master.usb.lusb_handle != NULL ) {
+			for ( i_device = 0 ; i_device < n_devices ; ++i_device ) {
+				if ( libusb_get_bus_number( device_list[i_device] ) == in->master.usb.bus_number
+					&& libusb_get_device_address( device_list[i_device] ) == in->master.usb.address ) {
+					present = 1 ;
+					break ;
+				}
+			}
+		}
+		if ( ! present ) {
+			++orphans ;
+			if ( in->reconnect_state < reconnect_error ) {
+				in->reconnect_state = reconnect_error ;
+			}
+		}
+	}
+	CONNIN_RUNLOCK ;
+	return orphans ;
+}
+
+/* Scans in a row that found a free adapter while a DS9490 connection lost its own */
+static unsigned int orphan_scans = 0 ;
+/* Leave a new adapter to a connection that lost its own for this many scans,
+ * then add it as a new bus master (the lost one may never come back) */
+#define USB_ORPHAN_SCANS 6
+
 /* Open a DS9490  -- low level code (to allow for repeats)  */
 static void USB_scan_for_adapters(void)
 {
@@ -173,8 +243,40 @@ static void USB_scan_for_adapters(void)
 	LEVEL_DEBUG("USB SCAN! %d total entries",n_devices);
 	MONITOR_RLOCK ;
 
+	// A connection that lost its adapter reconnects to it at its next access
+	// and keeps its bus number. A new bus master for the same adapter would
+	// leave the old one failing with "busy" for ever.
+	// So a free adapter first waits a few scans for such a connection.
+	{
+		int free_adapters = 0 ;
+		for ( i_device = 0 ; i_device < n_devices ; ++i_device ) {
+			if ( GOOD( USB_match( device_list[i_device] ) ) && ! usb_device_held( device_list[i_device] ) ) {
+				++free_adapters ;
+			}
+		}
+		if ( free_adapters == 0 ) {
+			orphan_scans = 0 ;
+			MONITOR_RUNLOCK ;
+			libusb_free_device_list(device_list, 1);
+			return ;
+		}
+		if ( usb_orphans( device_list, n_devices ) == 0 ) {
+			orphan_scans = 0 ;
+		} else if ( orphan_scans < USB_ORPHAN_SCANS ) {
+			++orphan_scans ;
+			LEVEL_DEBUG("USB scan: a DS9490 bus master waits for its adapter, add nothing new");
+			MONITOR_RUNLOCK ;
+			libusb_free_device_list(device_list, 1);
+			return ;
+		}
+	}
+
 	for ( i_device = 0 ; i_device < n_devices ; ++i_device ) {
 		libusb_device * current = device_list[i_device] ;
+		if ( usb_device_held( current ) ) {
+			// already ours: opening it again only fails with "busy"
+			continue ;
+		}
 		if ( GOOD( USB_match( current ) ) ) {
 			// Create a port and connection, fill in with name and then test for function and uniqueness
 			struct port_in * pin = AllocPort(NULL) ;
