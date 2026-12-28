@@ -124,6 +124,7 @@ struct port_in {
 	// new members only at the end (libow ABI)
 	char * usb_key ; // set only for ports added by the USB serial monitor (identifies the physical USB device)
 	unsigned int open_failures ; // failed opens in a row (serial), to log only the first
+	unsigned int reconnect_failures ; // failed reconnects in a row, to log only the first
 };
 
 /* This bug-fix/workaround function seem to be fixed now... At least on

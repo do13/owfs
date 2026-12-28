@@ -169,6 +169,15 @@ static void usb_buffer_traffic( BYTE * buffer )
 }
 
 
+/* After the first failed reconnect, the repeats go to the debug level only */
+#define USB_OPEN_FAILED(in, ...) do { \
+		if ( (in)->pown->reconnect_failures > 0 ) { \
+			LEVEL_DEBUG(__VA_ARGS__) ; \
+		} else { \
+			LEVEL_CONNECT(__VA_ARGS__) ; \
+		} \
+	} while (0)
+
 // libusb version
 // dev already set
 GOOD_OR_BAD DS9490_open( struct connection_in *in )
@@ -182,10 +191,14 @@ GOOD_OR_BAD DS9490_open( struct connection_in *in )
 	}
 
 	if ( (usb_err=libusb_open( dev, &usb )) != 0 ) {
-		// intentional print to console
-		fprintf(stderr, "<%s> Could not open the USB bus master. Is there a problem with permissions?\n",libusb_error_name(usb_err));
-		// And log
-		LEVEL_DEFAULT("<%s> Could not open the USB bus master. Is there a problem with permissions?",libusb_error_name(usb_err));
+		if ( in->pown->reconnect_failures > 0 ) {
+			LEVEL_DEBUG("<%s> Could not open the USB bus master",libusb_error_name(usb_err));
+		} else {
+			// intentional print to console
+			fprintf(stderr, "<%s> Could not open the USB bus master. Is there a problem with permissions?\n",libusb_error_name(usb_err));
+			// And log
+			LEVEL_DEFAULT("<%s> Could not open the USB bus master. Is there a problem with permissions?",libusb_error_name(usb_err));
+		}
 		STAT_ADD1_BUS(e_bus_open_errors, in);
 		return gbBAD ;
 	}
@@ -204,12 +217,12 @@ GOOD_OR_BAD DS9490_open( struct connection_in *in )
 	in->master.usb.timeout = 1000 * Globals.timeout_usb;
 
 	if ( (usb_err=libusb_set_configuration(usb, 1)) != 0 ) {
-		LEVEL_CONNECT("<%s> Failed to set configuration on USB DS9490 bus master at %s", libusb_error_name(usb_err), DEVICENAME(in) );
+		USB_OPEN_FAILED(in, "<%s> Failed to set configuration on USB DS9490 bus master at %s", libusb_error_name(usb_err), DEVICENAME(in) );
 	} else if ( (usb_err=libusb_claim_interface(usb, 0)) != 0 ) {
-		LEVEL_CONNECT("<%s> Failed to claim interface on USB DS9490 bus master at %s", libusb_error_name(usb_err), DEVICENAME(in) );
+		USB_OPEN_FAILED(in, "<%s> Failed to claim interface on USB DS9490 bus master at %s", libusb_error_name(usb_err), DEVICENAME(in) );
 	} else {
 		if ( (usb_err=libusb_set_interface_alt_setting(usb, 0, 3)) != 0 ) {
-			LEVEL_CONNECT("<%s> Failed to set alt interface on USB DS9490 bus master at %s", libusb_error_name(usb_err), DEVICENAME(in) );
+			USB_OPEN_FAILED(in, "<%s> Failed to set alt interface on USB DS9490 bus master at %s", libusb_error_name(usb_err), DEVICENAME(in) );
 		} else {
 			LEVEL_DEFAULT("Opened USB DS9490 bus master at %s.", DEVICENAME(in));
 
@@ -228,6 +241,7 @@ GOOD_OR_BAD DS9490_open( struct connection_in *in )
 		}
 	}
 	libusb_close(usb);
+	in->master.usb.lusb_handle = NULL ;	// closed: callers test the handle for success
 	in->master.usb.lusb_dev = NULL;
 
 	LEVEL_DEBUG("Did not successfully open DS9490 %s -- permission problem?",DEVICENAME(in)) ;
