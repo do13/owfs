@@ -55,12 +55,13 @@ struct usbserial_id {
 	const char * product_prefix ; // prefix, case insensitive, NULL = don't care
 	enum bus_mode busmode ;
 	const char * name ;
+	GOOD_OR_BAD (*detect)(struct port_in * pin) ; // opens and sets up the bus master
 } ;
 
 static const struct usbserial_id usbserial_table[] = {
 	// ElabNET Power Bus Master (FTDI FT-X with custom strings)
 	// USB descriptor: manufacturer "Elaborated Networks GmbH", product "PBM01-USB", serial "BM_xxxxxxxx"
-	{ 0x0403, 0x6015, "Elaborated Networks|ElabNET", "PBM", bus_pbm, "PBM", },
+	{ 0x0403, 0x6015, "Elaborated Networks|ElabNET", "PBM", bus_pbm, "PBM", PBM_detect, },
 } ;
 #define USBSERIAL_TABLE_SIZE ( sizeof(usbserial_table) / sizeof(usbserial_table[0]) )
 
@@ -679,14 +680,15 @@ static void USBSerial_add( const struct usbserial_found * found )
 	pin->busmode = found->id->busmode ;
 	pin->type = ct_serial ;
 
-	switch ( pin->busmode ) {
-		case bus_pbm:
-			detected = PBM_detect( pin ) ;
-			break ;
-		default:
-			LEVEL_DEBUG("No hotplug detection for this bus master type") ;
-			break ;
+	if ( found->id->detect == NULL ) {
+		USBSERIAL_LOG( first, "USB serial scan: no hotplug detection for %s at %s", found->id->name, found->devnode ) ;
+		if ( first ) {
+			keylist_add( &failed_devices, found->key ) ;
+		}
+		RemovePort( pin ) ; // not linked, just free
+		return ;
 	}
+	detected = (found->id->detect)( pin ) ;
 
 	if ( BAD(detected) ) {
 		USBSERIAL_LOG( first, "USB serial scan: cannot open %s at %s, will retry", found->id->name, found->devnode ) ;
