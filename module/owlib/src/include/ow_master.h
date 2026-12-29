@@ -172,6 +172,12 @@ struct master_usb_monitor {
 
 };
 
+// Search for USB serial bus masters (e.g. PBM) by USB VID:PID
+struct master_usbserial_monitor {
+	FILE_DESCRIPTOR_OR_ERROR shutdown_pipe[2] ;
+	int scan_interval ;
+};
+
 struct master_enet_monitor {
 	FILE_DESCRIPTOR_OR_ERROR shutdown_pipe[2] ;
 	int enet_scan_interval ;
@@ -210,6 +216,7 @@ union master_union {
 	struct master_server server ;
 	struct master_usb usb;
 	struct master_usb_monitor usb_monitor ;
+	struct master_usbserial_monitor usbserial_monitor ;
 	struct master_i2c i2c;
 	struct master_fake fake;
 	struct master_fake tester;

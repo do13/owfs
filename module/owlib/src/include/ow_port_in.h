@@ -58,6 +58,7 @@ enum bus_mode {
 	bus_external,
 	bus_ds1wm,
 	bus_k1wm,
+	bus_usbserial_monitor, // new values only at the end (libow ABI)
 };
 
 enum com_state {
@@ -119,6 +120,9 @@ struct port_in {
 	struct timeval timeout ; // for serial or tcp read
 	
 	pthread_mutex_t port_mutex;
+
+	// new members only at the end (libow ABI)
+	char * usb_key ; // set only for ports added by the USB serial monitor (identifies the physical USB device)
 };
 
 /* This bug-fix/workaround function seem to be fixed now... At least on

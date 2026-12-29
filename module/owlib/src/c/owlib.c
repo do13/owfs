@@ -259,6 +259,10 @@ static GOOD_OR_BAD SetupSingleInboundConnection( struct port_in * pin )
 		RETURN_BAD_IF_BAD( W1_monitor_detect(pin) ) ;
 		break;
 
+	case bus_usbserial_monitor:
+		RETURN_BAD_IF_BAD( USBSerial_monitor_detect(pin) ) ;
+		break;
+
 	case bus_usb_monitor:
 #if OW_USB
 		RETURN_BAD_IF_BAD( USB_monitor_detect(pin) ) ;

@@ -77,6 +77,7 @@ enum adapter_type {
 	adapter_pbm,
 	adapter_ds1wm,
 	adapter_k1wm,
+	adapter_usbserial_monitor, // new values only at the end (libow ABI)
 };
 
 enum e_reconnect {

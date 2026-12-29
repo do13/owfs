@@ -55,6 +55,7 @@
 #define GLOBAL_UNTOUCHED_TEMP_LIMIT	(-999.)
 
 #define DEFAULT_USB_SCAN_INTERVAL 10 /* seconds */
+#define DEFAULT_USBSERIAL_SCAN_INTERVAL 5 /* seconds */
 #define DEFAULT_ENET_SCAN_INTERVAL 60 /* seconds */
 #define DEFAULT_MASTERHUB_SCAN_INTERVAL 60 /* seconds */
 

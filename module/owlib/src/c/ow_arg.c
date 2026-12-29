@@ -143,8 +143,15 @@ GOOD_OR_BAD ARG_Device(const char *arg)
 
 GOOD_OR_BAD ARG_PBM(const char *arg)
 {
-	struct port_in * pin = NewPort( NULL ) ;
+	struct port_in * pin ;
 	struct connection_in * in ;
+
+	if ( arg != NULL && strncasecmp( arg, "scan", 4 ) == 0 ) {
+		// --pbm=scan or --pbm=scan:seconds -- alias for --usbserial=scan
+		return ARG_USBSerial_monitor( arg ) ;
+	}
+
+	pin = NewPort( NULL ) ;
 	if ( pin == NULL ) {
 		return gbBAD;
 	}
@@ -155,6 +162,31 @@ GOOD_OR_BAD ARG_PBM(const char *arg)
 	arg_data(arg,pin) ;
 	pin->busmode = bus_pbm ; // elabnet
 	return Serial_or_telnet( arg, in ) ;
+}
+
+// Thread that watches for USB serial bus masters (identified by VID:PID and USB strings)
+GOOD_OR_BAD ARG_USBSerial_monitor(const char *arg)
+{
+	struct port_in * pin ;
+	struct connection_in * in ;
+
+	if ( arg == NULL || strncasecmp( arg, "scan", 4 ) != 0 ) {
+		LEVEL_DEFAULT("USB serial bus masters: use --usbserial=scan or --usbserial=scan:<seconds>") ;
+		return gbBAD ;
+	}
+
+	pin = NewPort( NULL ) ;
+	if ( pin == NULL ) {
+		return gbBAD;
+	}
+	in = pin->first ;
+	if (in == NO_CONNECTION) {
+		return gbBAD;
+	}
+	arg_data(arg,pin) ;
+	pin->busmode = bus_usbserial_monitor ;
+	pin->type = ct_none ;
+	return gbGOOD ;
 }
 
 GOOD_OR_BAD ARG_EtherWeather(const char *arg)
