@@ -86,3 +86,110 @@ void LockSetup(void)
 	RWLOCK_INIT(Mutex.connin);
 	RWLOCK_INIT(Mutex.monitor);
 }
+
+/* Connection list lock with a gate for writers.
+ *
+ * A request holds the read lock from parsing its path until the end, and
+ * takes it again for nested paths (siblings, directories). The rwlock
+ * prefers readers, so under steady load a writer (USB serial monitor,
+ * browse) waits until no request at all is running, which may take many
+ * seconds. A writer-preferring rwlock would deadlock on the nested read
+ * locks instead.
+ *
+ * So a waiting writer closes a gate for new requests only: a thread that
+ * already holds the read lock passes, the running requests finish, and the
+ * writer gets the lock. Helper threads of a request (directory, simultaneous
+ * write, presence) call CONNIN_inherit() and pass as well. As a safeguard a
+ * reader waits at the gate for at most CONNIN_GATE_MAX_MS. */
+#define CONNIN_GATE_MAX_MS 1000
+static pthread_mutex_t connin_gate_mutex = PTHREAD_MUTEX_INITIALIZER ;
+static pthread_cond_t connin_gate_cond = PTHREAD_COND_INITIALIZER ;
+static int connin_writers_waiting = 0 ;
+static __thread int connin_depth = 0 ;	// read locks held by this thread
+
+/* The gate waits by a clock that does not jump with the wall time, where
+ * available: a time set back must not stretch the wait */
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+#define CONNIN_GATE_CLOCK CLOCK_MONOTONIC
+static pthread_once_t connin_gate_once = PTHREAD_ONCE_INIT ;
+static void connin_gate_init(void)
+{
+	pthread_condattr_t attr ;
+	if ( pthread_condattr_init( &attr ) == 0 ) {
+		if ( pthread_condattr_setclock( &attr, CONNIN_GATE_CLOCK ) == 0 ) {
+			pthread_cond_init( &connin_gate_cond, &attr ) ;
+		}
+		pthread_condattr_destroy( &attr ) ;
+	}
+}
+#else
+#define CONNIN_GATE_CLOCK CLOCK_REALTIME
+#endif
+
+void CONNIN_read_lock(void)
+{
+	if ( connin_depth <= 0 ) {
+		connin_depth = 0 ;
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+		pthread_once( &connin_gate_once, connin_gate_init ) ;
+#endif
+		pthread_mutex_lock( &connin_gate_mutex ) ;
+		if ( connin_writers_waiting > 0 ) {
+			struct timespec until ;
+			clock_gettime( CONNIN_GATE_CLOCK, &until ) ;
+			until.tv_sec += CONNIN_GATE_MAX_MS / 1000 ;
+			until.tv_nsec += (CONNIN_GATE_MAX_MS % 1000) * 1000000L ;
+			if ( until.tv_nsec >= 1000000000L ) {
+				until.tv_nsec -= 1000000000L ;
+				++until.tv_sec ;
+			}
+			while ( connin_writers_waiting > 0 ) {
+				if ( pthread_cond_timedwait( &connin_gate_cond, &connin_gate_mutex, &until ) == ETIMEDOUT ) {
+					break ; // never wait longer than without the gate
+				}
+			}
+		}
+		pthread_mutex_unlock( &connin_gate_mutex ) ;
+	}
+	RWLOCK_RLOCK( Mutex.connin ) ;
+	++connin_depth ;
+}
+
+void CONNIN_read_unlock(void)
+{
+	if ( connin_depth > 0 ) {
+		--connin_depth ;
+	}
+	RWLOCK_RUNLOCK( Mutex.connin ) ;
+}
+
+void CONNIN_write_lock(void)
+{
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+	pthread_once( &connin_gate_once, connin_gate_init ) ;
+#endif
+	pthread_mutex_lock( &connin_gate_mutex ) ;
+	++connin_writers_waiting ;
+	pthread_mutex_unlock( &connin_gate_mutex ) ;
+
+	RWLOCK_WLOCK( Mutex.connin ) ;
+
+	// holding the lock now: open the gate, new requests wait on the lock itself
+	pthread_mutex_lock( &connin_gate_mutex ) ;
+	--connin_writers_waiting ;
+	pthread_cond_broadcast( &connin_gate_cond ) ;
+	pthread_mutex_unlock( &connin_gate_mutex ) ;
+}
+
+void CONNIN_write_unlock(void)
+{
+	RWLOCK_WUNLOCK( Mutex.connin ) ;
+}
+
+// a helper thread of a request that holds the read lock
+void CONNIN_inherit(void)
+{
+	if ( connin_depth < 1 ) {
+		connin_depth = 1 ;
+	}
+}

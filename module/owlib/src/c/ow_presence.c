@@ -137,6 +137,8 @@ static void * CheckPresence_callback_conn(void * v)
 	struct checkpresence_struct cps_next ;
 	pthread_t thread;
 	int threadbad = 0 ;
+
+	CONNIN_inherit() ; // part of the caller's request, which holds the connection lock
 	
 	cps_next.cin = cps->cin->next ;
 	if ( cps_next.cin == NO_CONNECTION ) {
@@ -166,6 +168,8 @@ static void * CheckPresence_callback_port(void * v)
 	struct checkpresence_struct cps_next ;
 	pthread_t thread;
 	int threadbad = 0 ;
+
+	CONNIN_inherit() ; // part of the caller's request, which holds the connection lock
 	
 	cps_next.pin = cps->pin->next ;
 	if ( cps_next.pin == NULL ) {

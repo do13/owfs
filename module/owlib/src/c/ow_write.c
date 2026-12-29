@@ -281,6 +281,8 @@ static void * Simultaneous_write_callback_conn(void * v)
 	pthread_t thread;
 	int threadbad = 0;
 
+	CONNIN_inherit() ; // part of the caller's request, which holds the connection lock
+
 	if ( ss->cin == NULL ) {
 		return VOID_RETURN;
 	}
@@ -310,6 +312,8 @@ static void * Simultaneous_write_callback_port(void * v)
 	struct simultaneous_struct ss_next ;
 	pthread_t thread;
 	int threadbad = 0;
+
+	CONNIN_inherit() ; // part of the caller's request, which holds the connection lock
 
 	if ( ss->pin == NULL ) {
 		return VOID_RETURN;

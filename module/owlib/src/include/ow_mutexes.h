@@ -122,10 +122,20 @@ extern struct mutexes {
 #define PERSISTENT_RLOCK    RWLOCK_RLOCK(   Mutex.persistent_cache )
 #define PERSISTENT_RUNLOCK  RWLOCK_RUNLOCK( Mutex.persistent_cache )
 
-#define CONNIN_WLOCK      	RWLOCK_WLOCK(   Mutex.connin )
-#define CONNIN_WUNLOCK    	RWLOCK_WUNLOCK( Mutex.connin )
-#define CONNIN_RLOCK      	RWLOCK_RLOCK(   Mutex.connin )
-#define CONNIN_RUNLOCK    	RWLOCK_RUNLOCK( Mutex.connin )
+/* The connection list lock lets a waiting writer (adding or removing a bus
+ * master) in before new requests, see ow_locks.c */
+#define CONNIN_WLOCK      	CONNIN_write_lock()
+#define CONNIN_WUNLOCK    	CONNIN_write_unlock()
+#define CONNIN_RLOCK      	CONNIN_read_lock()
+#define CONNIN_RUNLOCK    	CONNIN_read_unlock()
+#define CONNIN_RLOCK_UNGATED	RWLOCK_RLOCK(   Mutex.connin )
+#define CONNIN_RUNLOCK_UNGATED	RWLOCK_RUNLOCK( Mutex.connin )
+
+void CONNIN_read_lock(void) ;
+void CONNIN_read_unlock(void) ;
+void CONNIN_write_lock(void) ;
+void CONNIN_write_unlock(void) ;
+void CONNIN_inherit(void) ;
 
 #define MONITOR_WLOCK      	RWLOCK_WLOCK(   Mutex.monitor )
 #define MONITOR_WUNLOCK    	RWLOCK_WUNLOCK( Mutex.monitor )
