@@ -245,6 +245,15 @@ static GOOD_OR_BAD Bundle_pack(const struct transaction_log *tl, const struct pa
 	Bundle_init(tb, pn);
 
 	for (t_index = tl; t_index->type != trxn_end; ++t_index) {
+		struct connection_in * in = pn->selected_connection ;
+		if ( ( t_index->type == trxn_power && in->iroutines.PowerByte != NO_POWERBYTE_ROUTINE )
+		  || ( t_index->type == trxn_bitpower && in->iroutines.PowerBit != NO_POWERBIT_ROUTINE ) ) {
+			// in a bundle the byte would go out without the strong pullup
+			LEVEL_DEBUG("Power item sent on its own");
+			RETURN_BAD_IF_BAD(Bundle_ship(tb, pn)) ;
+			RETURN_BAD_IF_BAD(BUS_transaction_single(t_index, pn)) ;
+			continue ;
+		}
 		switch (Pack_item(t_index, tb)) {
 		case gbGOOD:
 			LEVEL_DEBUG("Item added");
