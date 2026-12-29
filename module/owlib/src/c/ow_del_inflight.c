@@ -28,18 +28,21 @@ void Del_InFlight( GOOD_OR_BAD (*nomatch)(struct port_in * trial,struct port_in 
 	}
 
 	old_in = old_pin->first ;
-	LEVEL_DEBUG("Request master be removed: %s", DEVICENAME(old_in));
+	LEVEL_DEBUG("Request master be removed: %s", old_in==NO_CONNECTION ? "(by key)" : SAFESTRING(DEVICENAME(old_in)));
 
 	if ( nomatch == NULL ) {
 		nomatch = Default_nomatch ;
 	}
 
 	CONNIN_WLOCK ;
-	for ( pin = Inbound_Control.head_port ; pin != NULL ; pin = pin->next ) {
+	pin = Inbound_Control.head_port ;
+	while ( pin != NULL ) {
+		struct port_in * next = pin->next ; // read before RemovePort frees pin
 		if ( BAD( nomatch( old_pin, pin )) ) {
 			LEVEL_DEBUG("Removing BUS index=%d %s",pin->first->index,SAFESTRING(DEVICENAME(pin->first)));
 			RemovePort(pin) ;
 		}
+		pin = next ;
 	}
 	CONNIN_WUNLOCK ;
 }
