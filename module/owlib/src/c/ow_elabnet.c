@@ -66,6 +66,7 @@ static GOOD_OR_BAD PBM_readback_data( BYTE * resp, const size_t size, struct con
 static void PBM_flush( struct connection_in * in ) ;
 static void PBM_slurp(struct connection_in *in);
 static void PBM_channel_unknown(struct connection_in * in) ;
+static void PBM_need_reconnect(struct connection_in * in) ;
 static GOOD_OR_BAD PBM_write_channel(const BYTE * buf, size_t size, struct connection_in *in) ;
 
 // improved communication with firmware >= 0.154
@@ -76,6 +77,9 @@ static GOOD_OR_BAD PBM_sendback_data_ext(const BYTE * data, BYTE * resp, const s
 static GOOD_OR_BAD PBM_directory_ext(struct device_search *ds, struct connection_in * in);
 static GOOD_OR_BAD PBM_eval_select_resp(BYTE resp, struct connection_in * in);
 static void PBM_use_extended(struct connection_in * in);
+static void PBM_use_basic(struct connection_in * in);
+static GOOD_OR_BAD PBM_firmware(struct connection_in * in, unsigned int * version);
+static void PBM_set_firmware(struct connection_in * in, unsigned int version);
 
 static void PBM_setroutines(struct connection_in *in)
 {
@@ -153,8 +157,7 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	char * search;
 	struct port_in * pin = in->pown ;
 	unsigned int serial_number = 0;
-	unsigned int majorvers = 0, minorvers = 0;
-	SIZE_OR_ERROR actual_size;
+	unsigned int version;
 	/* Set up low-level routines */
 	PBM_setroutines(in);
 	pin->timeout.tv_sec = Globals.timeout_serial ;
@@ -184,42 +187,23 @@ static GOOD_OR_BAD PBM_detect_serial(struct connection_in * in)
 	pin->baud = B115200;
 	PBM_set_baud(in);
 
-	/* read more info from device */
-	if ( BAD( PBM_write(PBM_string("i"), 1, in) ) ) {
+	if ( BAD( PBM_firmware(in, &version) ) ) {
 		COM_close(in) ;
 		LEVEL_DEFAULT("PBM detection error");
 		return gbBAD;
 	}
-	/* read the version string */
-	/* 1W PBM (3 Port) [xxxxxxxx]*/
-	LEVEL_DEBUG("Checking PBM advanced infos");
-
-	memset( tmp, 0, sizeof(tmp) ) ;
-	actual_size = COM_read_with_timeout(PBM_string((tmp)), sizeof(tmp)-1, in);
-	if ( actual_size <= 0) {
-		COM_close(in) ;
-		LEVEL_DEBUG("No answer from device!!!");
-		return gbBAD;
-	}
-	PBM_slurp( in ) ;
-
-	sscanf(tmp, "Version:%d.%d;", &majorvers, &minorvers);
 
 	LEVEL_DEBUG("Adding child ports version");
 	in->adapter_name = name[0];
 	in->Adapter = adapter_pbm;
 	in->master.pbm.channel = 0;
 	in->master.pbm.serial_number = serial_number;
-	in->master.pbm.version = (majorvers<<16) | minorvers;
-
-	if ( PBM_IS_EXTENDED(in) ) {
-		LEVEL_DEBUG("PBM firmware %u.%u: using extended commands", majorvers, minorvers);
-		/* set before the channels are added: they are copied from this connection */
-		PBM_use_extended(in);
-		/* stay at 115200: at 230400 the firmware loses chars of long commands,
-		   because it blocks interrupts for every 1-Wire bit (about 75 us) while
-		   a char arrives every 43 us. The 1-Wire bus is the limit anyway. */
-	}
+	/* set before the channels are added: they are copied from this connection */
+	PBM_set_firmware(in, version);
+	/* stay at 115200, also with the extended commands: at 230400 the firmware
+	   loses chars of long commands, because it blocks interrupts for every
+	   1-Wire bit (about 75 us) while a char arrives every 43 us. The 1-Wire
+	   bus is the limit anyway. */
 
 	for (i = 1; i < 3; ++i) {
 		LEVEL_DEBUG("Trying to add PBM port: %d",i);
@@ -244,6 +228,57 @@ static void PBM_use_extended(struct connection_in * in)
 	in->iroutines.select_and_sendback = PBM_select_and_sendback;
 	in->iroutines.sendback_data = PBM_sendback_data_ext;
 	in->master.pbm.directory = PBM_directory_ext;
+}
+
+/* Back to the commands every firmware knows */
+static void PBM_use_basic(struct connection_in * in)
+{
+	in->iroutines.flags &= ~ADAP_FLAG_bundle;
+	in->iroutines.reset = PBM_reset;
+	in->iroutines.select = NO_SELECT_ROUTINE;
+	in->iroutines.select_and_sendback = NO_SELECTANDSENDBACK_ROUTINE;
+	in->iroutines.sendback_data = PBM_sendback_data;
+	in->master.pbm.directory = PBM_directory;
+}
+
+/* Read the firmware version: (major << 16) | minor, 0 if the answer is not recognized */
+static GOOD_OR_BAD PBM_firmware(struct connection_in * in, unsigned int * version)
+{
+	char info[MAX_PBM_VERSION_LENGTH+1];
+	unsigned int majorvers = 0, minorvers = 0;
+
+	LEVEL_DEBUG("Checking PBM advanced infos");
+	RETURN_BAD_IF_BAD( PBM_write(PBM_string("i"), 1, in) ) ;
+
+	memset( info, 0, sizeof(info) ) ;
+	if ( COM_read_with_timeout(PBM_string(info), sizeof(info)-1, in) <= 0 ) {
+		LEVEL_DEBUG("No answer from device!!!");
+		return gbBAD;
+	}
+	PBM_slurp( in ) ;
+
+	if ( sscanf(info, "Version:%u.%u;", &majorvers, &minorvers) != 2 ) {
+		LEVEL_DEBUG("PBM: firmware version not recognized");
+	}
+	*version = (majorvers<<16) | minorvers;
+	return gbGOOD;
+}
+
+/* Choose the commands by the firmware version, for all channels of the port.
+   The port must be locked (or not in use yet). */
+static void PBM_set_firmware(struct connection_in * in, unsigned int version)
+{
+	struct connection_in * channel ;
+
+	for ( channel = in->pown->first ; channel != NO_CONNECTION ; channel = channel->next ) {
+		channel->master.pbm.version = version;
+		if ( PBM_IS_EXTENDED(channel) ) {
+			PBM_use_extended(channel);
+		} else {
+			PBM_use_basic(channel);
+		}
+	}
+	LEVEL_DEBUG("PBM firmware %u.%u: using %s commands", version >> 16, version & 0xFFFF, PBM_IS_EXTENDED(in) ? "extended" : "basic");
 }
 
 /* After a reset the PBM starts its bootloader, which waits for commands
@@ -334,26 +369,76 @@ static void PBM_low_latency(struct connection_in * in)
 #endif
 }
 
-static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
+/* Open the port again after an error. Often the PBM still runs at the same
+   rate (only an answer was lost): then do not restart it, another channel may
+   be busy with a conversion. */
+static GOOD_OR_BAD PBM_still_running(struct connection_in * in, unsigned int * version)
 {
-	struct connection_in * in = pn->selected_connection ;
+	struct port_in * pin = in->pown ;
+	struct timeval timeout = pin->timeout ;
+	GOOD_OR_BAD ret ;
+
+	if ( pin->baud == B9600 ) {
+		return gbBAD ; // not set up yet
+	}
+	RETURN_BAD_IF_BAD( COM_open(in->master.pbm.head) ) ;
+	PBM_low_latency(in->master.pbm.head) ;
+	PBM_slurp(in) ;
+
+	pin->timeout.tv_sec = 0 ;
+	pin->timeout.tv_usec = PBM_FIRST_ANSWER_US ;
+	ret = PBM_firmware(in, version) ;
+	pin->timeout = timeout ;
+
+	return ( GOOD(ret) && *version != 0 ) ? gbGOOD : gbBAD ;
+}
+
+/* Open the port, start the PBM from the beginning and set the rate */
+static GOOD_OR_BAD PBM_restart(struct connection_in * in, unsigned int * version)
+{
 	struct port_in * pin = in->pown ;
 
-	COM_close(in->master.pbm.head ) ;
 	pin->baud = B9600;
-
 	RETURN_BAD_IF_BAD( COM_open(in->master.pbm.head ) ) ;
 	PBM_low_latency(in->master.pbm.head) ;
 	PBM_channel_unknown(in) ;
-	if ( BAD( PBM_version_wake(in, NULL) )) {
-		COM_close(in->master.pbm.head) ;
-		LEVEL_DEFAULT("PBM: detection error");
-		return gbBAD;
-	}
+	RETURN_BAD_IF_BAD( PBM_version_wake(in, NULL) ) ;
 
 	// same rate as chosen at detection, also for the extended commands
 	pin->baud = B115200;
 	PBM_set_baud(in);
+	return PBM_firmware(in, version) ;
+}
+
+static GOOD_OR_BAD PBM_reconnect( const struct parsedname  *pn )
+{
+	struct connection_in * in = pn->selected_connection ;
+	struct port_in * pin = in->pown ;
+	struct connection_in * channel ;
+	unsigned int version ;
+
+	COM_close(in->master.pbm.head ) ;
+	if ( BAD( PBM_still_running(in, &version) ) ) {
+		COM_close(in->master.pbm.head) ;
+		if ( BAD( PBM_restart(in, &version) ) ) {
+			COM_close(in->master.pbm.head) ;
+			pin->baud = B9600 ;
+			LEVEL_DEFAULT("PBM: detection error");
+			return gbBAD;
+		}
+	}
+
+	// the firmware may have been updated, or another PBM connected
+	if ( version != 0 && version != in->master.pbm.version ) {
+		LEVEL_CONNECT("PBM firmware changed from %u.%u to %u.%u", in->master.pbm.version >> 16, in->master.pbm.version & 0xFFFF, version >> 16, version & 0xFFFF);
+		PBM_set_firmware(in, version);
+	}
+
+	// one reconnect is enough for all channels of the port
+	for ( channel = pin->first ; channel != NO_CONNECTION ; channel = channel->next ) {
+		channel->reconnect_state = reconnect_ok ;
+		channel->AnyDevices = anydevices_unknown ;
+	}
 	return gbGOOD;
 }
 
@@ -587,6 +672,9 @@ static enum search_status PBM_next_both(struct device_search *ds, const struct p
 static void PBM_slurp(struct connection_in *in)
 {
 	PBM_channel_unknown(in) ; // called after errors: state of the firmware unknown
+	if ( FILE_DESCRIPTOR_NOT_VALID( in->pown->file_descriptor ) ) {
+		return ; // COM_slurp would open the port again
+	}
 	COM_slurp(in->master.pbm.head);
 }
 
@@ -606,7 +694,27 @@ static GOOD_OR_BAD PBM_read_true_length(BYTE * buf, size_t size, struct connecti
 //Special processing for the remote hub (add 0x0A)
 static GOOD_OR_BAD PBM_write(const BYTE * buf, size_t size, struct connection_in *in)
 {
-	return COM_write( buf, size, in->master.pbm.head ) ;
+	// not COM_write: it opens a lost port again without a word, but then the
+	// PBM may be at 9600 baud or have another firmware
+	if ( GOOD( COM_write_simple( buf, size, in->master.pbm.head ) ) ) {
+		return gbGOOD ;
+	}
+	if ( FILE_DESCRIPTOR_NOT_VALID( in->pown->file_descriptor ) ) {
+		PBM_need_reconnect(in) ;
+	}
+	return gbBAD ;
+}
+
+/* The port was closed after an error: all channels need PBM_reconnect */
+static void PBM_need_reconnect(struct connection_in * in)
+{
+	struct connection_in * channel ;
+
+	for ( channel = in->pown->first ; channel != NO_CONNECTION ; channel = channel->next ) {
+		if ( channel->reconnect_state < reconnect_error ) {
+			channel->reconnect_state = reconnect_error ;
+		}
+	}
 }
 
 static GOOD_OR_BAD PBM_search_type(struct device_search *ds, struct connection_in * in)
@@ -807,7 +915,10 @@ static GOOD_OR_BAD PBM_directory_ext(struct device_search *ds, struct connection
 	//in the resp buffer and get the rest of the response from the PBM
 	//device
 
-	RETURN_BAD_IF_BAD(PBM_read(PBM_string(resp), 1, in)) ;
+	if ( BAD(PBM_read(PBM_string(resp), 1, in)) ) {
+		++in->reconnect_state ;	// like a failed reset
+		return gbBAD ;
+	}
 
 	switch (resp[0]) {
 		case 'E':
@@ -968,9 +1079,11 @@ static GOOD_OR_BAD PBM_eval_select_resp(BYTE resp, struct connection_in * in)
 	switch (resp) {
 	case 'P':
 		in->AnyDevices = anydevices_yes;
+		in->reconnect_state = reconnect_ok;
 		return gbGOOD;
 	case 'N':
 		in->AnyDevices = anydevices_no;
+		in->reconnect_state = reconnect_ok;
 		LEVEL_DEBUG("PBM select: no presence pulse");
 		return gbBAD;
 	case 'S':	// line shorted
@@ -1098,7 +1211,10 @@ static GOOD_OR_BAD PBM_select_and_sendback(const BYTE * data, BYTE * resp, const
 	RETURN_BAD_IF_BAD(PBM_write_channel(buf, offset+this_length2+1, in) ) ;
 
 	// read back: status character, then the data
-	RETURN_BAD_IF_BAD( PBM_readback_data(buf, 1+this_length2, in) ) ;
+	if ( BAD( PBM_readback_data(buf, 1+this_length2, in) ) ) {
+		++in->reconnect_state ;	// like a failed reset
+		return gbBAD ;
+	}
 	RETURN_BAD_IF_BAD( PBM_eval_select_resp(buf[0], in) ) ;
 	string2bytes((char *) &buf[1], resp, this_length);
 
@@ -1124,7 +1240,10 @@ static GOOD_OR_BAD PBM_select(const struct parsedname *pn)
 	RETURN_BAD_IF_BAD(PBM_write_channel(buf, 3+2*SERIAL_NUMBER_SIZE+1, in) ) ;
 
 	// read back the status character
-	RETURN_BAD_IF_BAD( PBM_readback_data(buf, 1, in) ) ;
+	if ( BAD( PBM_readback_data(buf, 1, in) ) ) {
+		++in->reconnect_state ;	// like a failed reset
+		return gbBAD ;
+	}
 	return PBM_eval_select_resp(buf[0], in) ;
 }
 

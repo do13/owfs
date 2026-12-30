@@ -148,14 +148,22 @@ static ZERO_OR_ERROR FS_dir_both(void (*dirfunc) (void *, const struct parsednam
 
 	} else if (SpecifiedLocalBus(pn_raw_directory)) {
 		if (IsAlarmDir(pn_raw_directory)) {	/* root or branch directory -- alarm state */
-			ret = FS_alarmdir(dirfunc, v, pn_raw_directory);
+			if ( BAD(TestConnection(pn_raw_directory)) ) {	// reconnect ok?
+				ret = -ECONNABORTED;
+			} else {
+				ret = FS_alarmdir(dirfunc, v, pn_raw_directory);
+			}
 		} else {
 			if (pn_raw_directory->ds2409_depth == 0) {
 				// only add funny directories for non-micro hub (DS2409) branches
 				FS_interface_dir(dirfunc, v, pn_raw_directory);
 			}
 			/* Now get the actual devices */
-			ret = FS_cache_or_real(dirfunc, v, pn_raw_directory, flags);
+			if ( BAD(TestConnection(pn_raw_directory)) ) {	// reconnect ok?
+				ret = -ECONNABORTED;
+			} else {
+				ret = FS_cache_or_real(dirfunc, v, pn_raw_directory, flags);
+			}
 			/* simultaneous directory */
 			if (flags[0] & (DEV_temp | DEV_volt)) {
 				FS_simultaneous_entry(dirfunc, v, pn_raw_directory);
