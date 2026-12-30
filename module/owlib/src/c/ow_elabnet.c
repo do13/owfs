@@ -627,7 +627,7 @@ static GOOD_OR_BAD PBM_search_type(struct device_search *ds, struct connection_i
 	if (ds->search == _1W_CONDITIONAL_SEARCH_ROM) {
 		RETURN_BAD_IF_BAD(PBM_write(PBM_string("tEC"), 3, in)) ;
 		RETURN_BAD_IF_BAD(PBM_read(PBM_string(resp), response_length, in)) ;
-		if (strstr(resp, "EC") == NULL) {
+		if (memcmp(resp, "EC", 2) != 0) {
 			LEVEL_DEBUG("PBM did not change to conditional search");
 			return gbBAD;
 		}
@@ -635,7 +635,7 @@ static GOOD_OR_BAD PBM_search_type(struct device_search *ds, struct connection_i
 	} else {
 		RETURN_BAD_IF_BAD( PBM_write(PBM_string("tF0"), 3, in));
 		RETURN_BAD_IF_BAD(PBM_read(PBM_string(resp), response_length, in));
-		if (strstr(resp, "F0") == NULL) {
+		if (memcmp(resp, "F0", 2) != 0) {
 			LEVEL_DEBUG("PBM did not change to normal search");
 			return gbBAD;
 		}
