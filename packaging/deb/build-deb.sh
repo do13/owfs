@@ -11,6 +11,7 @@
 #
 # Environment:
 #   BASE        upstream commit the patches start from (default: 62cb355d, master before this work)
+#   UPSTREAM    fixes from upstream master before BASE that the distributions' 3.2p4 lacks
 #   PATCH_PATHS paths included in the patches (default: module)
 #   LOCAL_TAG   version suffix (default: usbserial)
 #   REVISION    number appended to LOCAL_TAG (default: 1)
@@ -20,6 +21,9 @@
 set -eu
 
 BASE=${BASE:-62cb355d}
+# whitespace (needed by the next one), start arguments in the UUID,
+# notify socket path, DS2404 transaction without end
+UPSTREAM=${UPSTREAM-"10d7e85ae d1ccbf983 07aa13845 b097c8e7e"}
 PATCH_PATHS=${PATCH_PATHS:-module}
 LOCAL_TAG=${LOCAL_TAG:-usbserial}
 REVISION=${REVISION:-1}
@@ -58,6 +62,11 @@ echo "### distribution version $OLDVER"
 git config --global --add safe.directory '*'
 PATCHDIR=$(mktemp -d)
 git -C "$SRC" format-patch -q --no-signature -o "$PATCHDIR" "$BASE..HEAD" -- $PATCH_PATHS
+n=0
+for c in $UPSTREAM; do      # 0000-*: before our own patches
+    n=$((n + 1))
+    git -C "$SRC" format-patch -q --no-signature --stdout -1 "$c" -- $PATCH_PATHS > "$PATCHDIR/0000-$n-upstream-$c.patch"
+done
 [ -n "$(ls "$PATCHDIR")" ] || { echo "no patches between $BASE and HEAD"; exit 1; }
 mkdir -p debian/patches
 touch debian/patches/series
