@@ -99,6 +99,16 @@ jobs:
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS )
           ls -l dist
 
+      # pbm-update and pbm-firmware have their own repositories and releases
+      - name: PBM update packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for r in pbm-update pbm-firmware; do
+            gh release download -R "$GITHUB_REPOSITORY_OWNER/$r" --pattern '*.deb' --dir extra
+          done
+          ls -l extra
+
       - name: APT repository
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
@@ -107,7 +117,7 @@ jobs:
           sudo apt-get install -y -q reprepro
           export GNUPGHOME="$(mktemp -d)"
           printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
-          sh packaging/deb/make-repo.sh out site "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          sh packaging/deb/make-repo.sh out site "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" extra
           gpg --batch --yes --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
           rm -rf "$GNUPGHOME"
 

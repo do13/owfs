@@ -9,7 +9,8 @@ This is [do13/owfs](https://github.com/do13/owfs), a fork of
 - **USB serial hotplug** (`--usbserial=scan`, Linux): known USB serial bus
   masters are detected when they are plugged in and removed with all their
   channels when they are unplugged. No device name in the configuration,
-  no restart after a replug. Currently known: PBM01-USB (Elaborated Networks).
+  no restart after a replug. Currently known: Power Bus Master
+  (PBM01-USB).
   The kernel's uevents trigger a scan right away (an unplugged bus master is
   gone within about 0.3 s); a periodic scan covers systems without uevents,
   such as containers. The device node is found by its device number, so it
@@ -21,7 +22,8 @@ This is [do13/owfs](https://github.com/do13/owfs), a fork of
 - **Extended PBM protocol** for PBM firmware 0.154 and newer: reset, match
   ROM and data in one command, the whole directory in one request. Short
   accesses get 3 to 5 times faster. Older firmware keeps the old protocol.
-  Detection also handles the PBM bootloader after a restart.
+  Detection also handles the PBM bootloader after a restart. The firmware
+  version is read again when the PBM reconnects.
 - **Faster DS18B20 on the PBM**: powered sensors are polled until the
   conversion is done instead of waiting the worst case (12 bit: about 700
   instead of 1065 ms), and the other channels stay usable meanwhile. The
@@ -62,6 +64,27 @@ Signing key fingerprint: `F49C 8232 30F2 32C4 E5A2 163F 3772 D144 4355 AFC3`
 (check with `gpg --show-keys /usr/share/keyrings/owfs-do13-archive-keyring.gpg`).
 More at <https://do13.github.io/owfs/>. The packages are also attached to the
 [releases](https://github.com/do13/owfs/releases).
+
+## PBM firmware update
+
+`pbm-update` writes a new firmware to the PBM on Linux. It checks the file and
+the device first and compares the version afterwards. The firmware is in the
+separate package `pbm-firmware`. The tool is free software (GPLv2), the firmware
+is proprietary: it may be redistributed unmodified and used on PBM devices.
+Therefore it is in the component `non-free`: change the line `Components: main`
+in `/etc/apt/sources.list.d/owfs-do13.sources` to `Components: main non-free`.
+
+```sh
+sudo apt update
+sudo apt install pbm-update pbm-firmware
+sudo systemctl stop owserver.socket owserver.service
+sudo pbm-update --latest /dev/ttyUSB0    # asks before writing, takes about 15 s
+sudo systemctl start owserver.socket owserver.service
+```
+
+Installing the packages does not change the PBM. Do not disconnect it during the
+update. All steps, and what to do after an interrupted update:
+[pbm-update](https://github.com/do13/pbm-update).
 
 ## Options
 

@@ -1,12 +1,15 @@
 #!/bin/sh
 # Build a signed APT repository from the packages of build-deb.sh.
 #
-#   make-repo.sh <packages> <site> <url>
+#   make-repo.sh <packages> <site> <url> [<extra>]
 #
 # <packages>  directory with one subdirectory per distribution, named
 #             <id>-<codename> as build-deb.sh creates them (debian-trixie, ...)
 # <site>      output directory, published as it is (GitHub Pages)
 # <url>       URL the site is published at, for the instructions
+# <extra>     directory with packages for all distributions (pbm-update,
+#             pbm-firmware). A package with the section non-free/... goes into
+#             the component non-free.
 #
 # Signs with the default secret key of gpg (GNUPGHOME). Needs reprepro.
 
@@ -15,6 +18,7 @@ set -eu
 IN=$1
 SITE=$2
 URL=$3
+EXTRA=${4:-}
 NAME=owfs-do13
 KEYRING=$NAME-archive-keyring.gpg
 
@@ -34,7 +38,7 @@ Origin: do13 owfs
 Label: owfs-usbserial
 Codename: $codename
 Architectures: $archs
-Components: main
+Components: main non-free
 Description: owfs with USB serial hotplug and extended PBM protocol
 SignWith: $FPR
 
@@ -47,6 +51,10 @@ for d in "$IN"/*/; do
     # without the -dbgsym packages: large, and rarely wanted from here
     reprepro --basedir "$WORK" --outdir "$SITE" includedeb "$codename" \
         $(ls "$d"/*.deb | grep -v -- '-dbgsym_')
+    if [ -n "$EXTRA" ]; then
+        reprepro --basedir "$WORK" --outdir "$SITE" includedeb "$codename" \
+            $(ls "$EXTRA"/*.deb | grep -v -- '-dbgsym_')
+    fi
 done
 rm -rf "$SITE/db" "$SITE/conf"
 
@@ -86,6 +94,9 @@ times faster.</li>
 8 times faster (<code>--pbm_stdlatency</code> keeps the default).</li>
 <li><b>DS18B20</b>: powered sensors on the PBM are polled (12 bit about 700 instead of
 1065 ms); simultaneous conversion powers parasite sensors correctly (no 85 &deg;C).</li>
+<li><b>PBM firmware update</b>: <a href="https://github.com/do13/pbm-update">pbm-update</a>
+(GPLv2) writes the firmware of the package <code>pbm-firmware</code> to the PBM, see
+<a href="#firmware">below</a>.</li>
 </ul>
 <p>Details, options and measurements: <a href="https://github.com/do13/owfs#about-this-fork">README</a>.</p>
 
@@ -111,6 +122,19 @@ sudo apt install owserver</pre>
 <pre>server: usbserial = scan
 server: port = localhost:4304</pre>
 <p>Then <code>sudo systemctl restart owserver</code> and <code>owdir -s 4304 /</code>.</p>
+
+<h2 id="firmware">PBM firmware update</h2>
+<p>The firmware is proprietary, therefore it is in the component <code>non-free</code>.
+Add it to <code>/etc/apt/sources.list.d/$NAME.sources</code>:</p>
+<pre>Components: main non-free</pre>
+<p>Then:</p>
+<pre>sudo apt update
+sudo apt install pbm-update pbm-firmware
+sudo systemctl stop owserver.socket owserver.service
+sudo pbm-update --latest /dev/ttyUSB0
+sudo systemctl start owserver.socket owserver.service</pre>
+<p>Installing the packages does not change the PBM. All steps, and what to do after an
+interrupted update: <a href="https://github.com/do13/pbm-update">pbm-update</a>.</p>
 
 <h2>Signing key</h2>
 <p><code>do13 owfs APT repository</code>, ed25519, fingerprint<br>
